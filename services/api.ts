@@ -237,26 +237,46 @@ export async function postImpediment(payload: any): Promise<boolean> {
 const MANPOWERS_URL = (jobcardNumber: string) =>
   `${BASE_URL}/api/jobcard/${encodeURIComponent(jobcardNumber)}/manpowers/`;
 
-const DFR_CLOSE_URL = (jobcardNumber: string) =>
-  `${BASE_URL}/api/dfr/${encodeURIComponent(jobcardNumber)}/close/`;
+/** Tipos fortes para a tela */
+export type ManpowerItem = {
+  jobcard_number: string;
+  discipline: string;
+  working_code: string;
+  direct_labor: string;
+  qty: number | string;
+  hours: number | null;
+  task_order: number;
+  task_description?: string | null;
+};
 
+export type JobcardManpowersResponse = {
+  jobcard: string;
+  discipline: string;
+  working_code: string;
+  manpowers: ManpowerItem[];
+  /** Catálogo global sem repetição (vem da MESMA rota) */
+  all_labors?: string[];
+};
 
 /**
- * Busca manpowers de um JobCard com descrição da tarefa (via TaskBase).
+ * Busca manpowers de um JobCard com descrição da tarefa (via TaskBase)
+ * e o catálogo global de direct_labor (campo all_labors).
  */
-export async function fetchJobcardManpowers(jobcardNumber: string): Promise<any> {
+export async function fetchJobcardManpowers(
+  jobcardNumber: string
+): Promise<JobcardManpowersResponse> {
   let headers = await getHeaders();
   if (!headers.Authorization) throw new Error("Token inválido");
 
   try {
     const res = await http.get(MANPOWERS_URL(jobcardNumber), { headers });
-    return res.data;
+    return res.data as JobcardManpowersResponse;
   } catch (err: any) {
     if (err?.response?.status === 401) {
       headers = await getHeaders();
       if (headers.Authorization) {
         const res2 = await http.get(MANPOWERS_URL(jobcardNumber), { headers });
-        return res2.data;
+        return res2.data as JobcardManpowersResponse;
       }
     }
     throw err;
@@ -264,24 +284,56 @@ export async function fetchJobcardManpowers(jobcardNumber: string): Promise<any>
 }
 
 /**
- * Fecha o DFR de um JobCard no final do dia.
- * Backend consolida horas/qty e gera número sequencial.
+ * Fecha o DFR de um JobCard (gera número sequencial no backend).
+ * Envie opcionalmente a data do DFR (YYYY-MM-DD) e qualquer payload extra.
+ *
+ * Ex. uso: postCloseDFR(jobcardNumber, "2025-08-20", { notes: "Rain delay" })
  */
-export async function postCloseDFR(jobcardNumber: string): Promise<any> {
+// --- Appropriation / DFR Endpoints ---
+const DFR_CLOSE_URL = (jobcardNumber: string) =>
+  `${BASE_URL}/api/dfr/${encodeURIComponent(jobcardNumber)}/close/`;
+
+/**
+ * Fecha o DFR enviando payload completo:
+ * - report_date: 'YYYY-MM-DD'
+ * - items: [{ task_description, task_order?, direct_labor, hours, qty, jobcard_number?, discipline?, working_code?, source? }, ...]
+ * - notes?: string
+ * - snapshot?: any (JSON)
+ */
+export async function postCloseDFR(
+  jobcardNumber: string,
+  report_date: string,
+  items: Array<{
+    task_description: string;
+    task_order?: number | null;
+    direct_labor: string;
+    hours: number;
+    qty: number;
+    jobcard_number?: string;
+    discipline?: string;
+    working_code?: string;
+    source?: string;
+  }>,
+  notes?: string,
+  snapshot?: any
+): Promise<any> {
   let headers = await getHeaders();
   if (!headers.Authorization) throw new Error("Token inválido");
 
+  const body = { report_date, items, notes: notes || "", snapshot: snapshot ?? null };
+
   try {
-    const res = await http.post(DFR_CLOSE_URL(jobcardNumber), {}, { headers });
-    return res.data; // { dfr_number, total_hours, total_manpower, ... }
+    const res = await http.post(DFR_CLOSE_URL(jobcardNumber), body, { headers });
+    return res.data;
   } catch (err: any) {
     if (err?.response?.status === 401) {
       headers = await getHeaders();
       if (headers.Authorization) {
-        const res2 = await http.post(DFR_CLOSE_URL(jobcardNumber), {}, { headers });
+        const res2 = await http.post(DFR_CLOSE_URL(jobcardNumber), body, { headers });
         return res2.data;
       }
     }
     throw err;
   }
 }
+

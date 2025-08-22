@@ -14,6 +14,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { fetchJobcards } from "../services/api";
 import { useRouter } from "expo-router";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { syncAllJobcardDetails } from '../utils/syncAllJobcardDetails';
 
 const theme = {
   bg: "#F7F8FA",
@@ -46,6 +47,9 @@ export default function JobCardPickerScreen() {
   const [openLocation, setOpenLocation] = useState(false);
   const [openLevel, setOpenLevel] = useState(false);
 
+  const [syncing, setSyncing] = useState(false);
+  const [progress, setProgress] = useState({ current: 0, total: 0 });
+
   const router = useRouter();
 
   useEffect(() => {
@@ -53,7 +57,6 @@ export default function JobCardPickerScreen() {
       let data = [];
       try {
         const fullData = await fetchJobcards();
-        // Filtra todos que NÃO são "NO CHECKED" ou "NOT CHECKED"
         data = fullData
           .filter((j: any) =>
             j.jobcard_status !== "NO CHECKED" &&
@@ -70,6 +73,10 @@ export default function JobCardPickerScreen() {
         const raw = await AsyncStorage.getItem("jobcards_offline");
         if (raw) {
           data = JSON.parse(raw);
+        } else {
+          // AVISO SE NÃO HOUVER DADOS LOCAIS
+          alert("Offline. No local jobcards available.");
+          data = [];
         }
       }
       setJobcards(data);
@@ -301,7 +308,10 @@ export default function JobCardPickerScreen() {
           gap: 8,
         }}
         onPress={async () => {
+          setSyncing(true);
+          setProgress({ current: 0, total: 0 });
           try {
+            // Sincroniza lista simples
             const fullData = await fetchJobcards();
             const data = fullData
               .filter((j: any) =>
@@ -317,10 +327,18 @@ export default function JobCardPickerScreen() {
             setJobcards(data);
             setFiltered(data);
             await AsyncStorage.setItem("jobcards_offline", JSON.stringify(data));
-            alert("Jobcards synchronized!");
+
+            // Sincroniza detalhes de todas as jobcards com progresso
+            await syncAllJobcardDetails((current, total) => {
+              setProgress({ current, total });
+            });
+
+            alert("Jobcards and details synchronized!");
           } catch (err) {
             console.log("SYNC ERROR:", err);
             alert("Network error. Could not synchronize.");
+          } finally {
+            setSyncing(false);
           }
         }}
       >
@@ -329,6 +347,36 @@ export default function JobCardPickerScreen() {
           Synchronize
         </Text>
       </Pressable>
+
+      {/* Modal de progresso */}
+      <Modal visible={syncing} transparent animationType="fade">
+        <View style={styles.modalBg}>
+          <View style={[styles.modalCard, { alignItems: 'center' }]}>
+            <Ionicons name="cloud-download-outline" size={32} color={theme.black} style={{ marginBottom: 12 }} />
+            <Text style={{ fontWeight: '900', fontSize: 16, marginBottom: 8, color: theme.text }}>
+              Downloading jobcard details...
+            </Text>
+            <Text style={{ fontSize: 14, color: theme.sub }}>
+              {progress.current} / {progress.total} jobcards
+            </Text>
+            <View style={{ height: 8 }} />
+            <View style={{
+              width: '100%',
+              height: 8,
+              backgroundColor: theme.surface2,
+              borderRadius: 4,
+              overflow: 'hidden',
+              marginTop: 12,
+            }}>
+              <View style={{
+                width: progress.total > 0 ? `${(progress.current / progress.total) * 100}%` : '0%',
+                height: 8,
+                backgroundColor: theme.black,
+              }} />
+            </View>
+          </View>
+        </View>
+      </Modal>
 
       {/* Lista */}
       <FlatList

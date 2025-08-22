@@ -17,10 +17,11 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { fetchJobcardManpowers, postCloseDFR } from "../services/api";
 import DateTimePicker from "@react-native-community/datetimepicker";
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 type Grouped = Record<string, Array<any>>;
 
-// 80% light palette + black accents (no bold anywhere)
+// Light palette (≈80%) + black accents (no bold)
 const ui = {
   bg: "#F7F8FA",
   card: "#FFFFFF",
@@ -49,7 +50,7 @@ function decToHHMM(dec: number): string {
   return `${sign}${hh}:${mm.toString().padStart(2, "0")}`;
 }
 
-// accepts "1.5", "1:30", "90" (minutes), "1:80" -> normalizes
+// accepts "1.5", "1:30", "90" (minutes), "1:80" -> normalizes to 2:20
 function parseFlexibleToDec(raw: string | number): number {
   if (typeof raw === "number") return raw;
   let s = (raw || "").toString().trim();
@@ -89,15 +90,51 @@ function initials(name: string) {
     .join("");
 }
 
+// ---- achata groups -> items para salvar no backend ----
+function flattenGroupsToItems(groups: Record<string, Array<any>>) {
+  const items: Array<{
+    task_description: string;
+    task_order?: number | null;
+    direct_labor: string;
+    hours: number;
+    qty: number;
+    jobcard_number?: string;
+    discipline?: string;
+    working_code?: string;
+    source?: string;
+  }> = [];
+
+  Object.entries(groups).forEach(([task, arr]) => {
+    arr.forEach((it) => {
+      const hoursDec = Number(it.worked_hours) || 0;
+      if (hoursDec <= 0) return; // ignore zero-hour rows (mude se quiser salvar mesmo 0h)
+      items.push({
+        task_description: task,
+        task_order: it.task_order ?? null,
+        direct_labor: it.direct_labor,
+        hours: Math.round(hoursDec * 100) / 100,
+        qty: 1,
+        jobcard_number: it.jobcard_number,
+        discipline: it.discipline,
+        working_code: it.working_code,
+        source: it._temp ? "MANUAL" : "ALLOCATED",
+      });
+    });
+  });
+
+  return items;
+}
+
 export default function AppropriationDetail() {
   const { jobcardNumber } = useLocalSearchParams<{ jobcardNumber: string }>();
   const router = useRouter();
   const insets = useSafeAreaInsets();
 
   const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
   const [meta, setMeta] = useState<any>(null);
   const [groups, setGroups] = useState<Grouped>({});
-  const [catalog, setCatalog] = useState<string[]>([]); // vindo do próprio jobcard
+  const [catalog, setCatalog] = useState<string[]>([]); // catálogo global de labors (sem repetir)
 
   // modal add labor
   const [modalOpen, setModalOpen] = useState<{ task: string } | null>(null);
@@ -108,43 +145,77 @@ export default function AppropriationDetail() {
 
   const [date, setDate] = useState(new Date());
   const [showDatePicker, setShowDatePicker] = useState(false);
+  const [notes, setNotes] = useState("");
 
   useEffect(() => {
     (async () => {
+      let res;
       try {
-        const res = await fetchJobcardManpowers(jobcardNumber);
-        setMeta(res);
-
-        // monta grupos e repete por qty (>1 => N linhas)
-        const g: Grouped = {};
-        const uniqueFromJobcard = new Set<string>();
-
-        (res.manpowers || []).forEach((m: any) => {
-          const key = m.task_description || "Task without description";
-          if (!g[key]) g[key] = [];
-
-          const qtyRaw =
-            typeof m.qty === "string" ? parseFloat(m.qty) : Number(m.qty || 1);
-          const qty = Math.max(1, isFinite(qtyRaw) ? Math.trunc(qtyRaw) : 1);
-
-          for (let i = 0; i < qty; i++) {
-            g[key].push({
-              ...m,
-              _instance: i + 1, // index da repetição
-              worked_hours: typeof m.hours === "number" ? m.hours : 0,
-            });
-          }
-
-          if (m.direct_labor) uniqueFromJobcard.add(m.direct_labor);
-        });
-
-        setGroups(g);
-
-        // catálogo SEM /api/labors/: usa funções únicas do próprio jobcard
-        setCatalog(Array.from(uniqueFromJobcard).sort());
-      } finally {
-        setLoading(false);
+        // Tenta buscar online
+        res = await fetchJobcardManpowers(jobcardNumber);
+        await AsyncStorage.setItem(
+          `jobcard_manpowers_${jobcardNumber}`,
+          JSON.stringify(res)
+        );
+      } catch (err) {
+        // Se falhar, busca local
+        const raw = await AsyncStorage.getItem(`jobcard_manpowers_${jobcardNumber}`);
+        if (raw) {
+          res = JSON.parse(raw);
+        } else {
+          setLoading(false);
+          Alert.alert(
+            "Offline",
+            "No local data available for this jobcard."
+          );
+          return;
+        }
       }
+
+      setMeta(res);
+
+      // monta grupos e repete por qty (>1 => N linhas)
+      const g: Grouped = {};
+      const uniqueFromJobcard = new Set<string>();
+
+      (res.manpowers || []).forEach((m: any) => {
+        const key = m.task_description || "Task without description";
+        if (!g[key]) g[key] = [];
+
+        const qtyRaw =
+          typeof m.qty === "string" ? parseFloat(m.qty) : Number(m.qty || 1);
+        const qty = Math.max(1, isFinite(qtyRaw) ? Math.trunc(qtyRaw) : 1);
+
+        for (let i = 0; i < qty; i++) {
+          g[key].push({
+            ...m,
+            _instance: i + 1,
+            worked_hours: typeof m.hours === "number" ? m.hours : 0,
+          });
+        }
+
+        if (m.direct_labor) uniqueFromJobcard.add(m.direct_labor);
+      });
+
+      setGroups(g);
+
+      // Catálogo global de labors
+      const fromApi = Array.isArray(res.all_labors) ? res.all_labors : [];
+      const rawList = fromApi.length
+        ? fromApi
+        : Array.from(uniqueFromJobcard);
+
+      const uniqueCatalog: string[] = Array.from(
+        new Set<string>(
+          rawList
+            .map((x: string) => (x || "").toString().trim())
+            .filter(Boolean)
+        )
+      ).sort((a: string, b: string) => a.localeCompare(b));
+
+      setCatalog(uniqueCatalog);
+
+      setLoading(false);
     })();
   }, [jobcardNumber]);
 
@@ -215,7 +286,7 @@ export default function AppropriationDetail() {
     setGroups(clone);
   };
 
-  // ====== add labor to task (from catalog of this jobcard) ======
+  // ====== add labor to task (from global catalog) ======
   const addLaborToTask = (task: string, labor: string) => {
     // herda metadados do primeiro item da task
     const base = groups[task]?.[0] || {};
@@ -238,13 +309,38 @@ export default function AppropriationDetail() {
     setSearch("");
   };
 
+  // Catálogo filtrado somente pela busca
+  const filteredCatalog = useMemo(() => {
+    if (!modalOpen) return [];
+    return catalog.filter((c) =>
+      c.toLowerCase().includes(search.toLowerCase())
+    );
+  }, [catalog, search, modalOpen]);
+
+  // Finalizar DFR (envia a data selecionada + items + notes + snapshot)
   const finalize = async () => {
+    const ymd = new Date(date.getTime() - date.getTimezoneOffset() * 60000)
+      .toISOString()
+      .slice(0, 10);
+
+    const items = flattenGroupsToItems(groups);
+    if (!items.length) {
+      Alert.alert("Daily Field Report", "Enter at least one hour before closing.");
+      return;
+    }
+
+    const snapshot = { meta, date: ymd, totals, groups };
+
     try {
-      const dfr = await postCloseDFR(jobcardNumber);
-      Alert.alert("DFR", `DFR created: ${dfr?.dfr_number || "DFR-XXXX"}`);
+      setSaving(true);
+      // postCloseDFR(jobcardNumber, report_date, items, notes?, snapshot?)
+      const dfr = await postCloseDFR(jobcardNumber, ymd, items, notes, snapshot);
+      Alert.alert("Daily Field Report", `Created ${dfr?.dfr_number || "DFR-XXXX"}`);
       router.back();
-    } catch {
-      Alert.alert("DFR", "Failed to close DFR");
+    } catch (e) {
+      Alert.alert("Daily Field Report", "Failed to close DFR");
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -255,10 +351,6 @@ export default function AppropriationDetail() {
       </View>
     );
   }
-
-  const filteredCatalog = catalog.filter((c) =>
-    c.toLowerCase().includes(search.toLowerCase())
-  );
 
   return (
     <View style={styles.screen}>
@@ -304,6 +396,29 @@ export default function AppropriationDetail() {
           </View>
         </View>
 
+        {/* Notes */}
+        <View style={{ marginHorizontal: 16, marginTop: 10 }}>
+          <Text style={{ color: ui.sub, fontSize: 12, marginBottom: 6 }}>
+            Notes (optional)
+          </Text>
+          <TextInput
+            value={notes}
+            onChangeText={setNotes}
+            placeholder="Add a note..."
+            placeholderTextColor={ui.sub}
+            style={{
+              backgroundColor: ui.card2,
+              borderColor: ui.border,
+              borderWidth: 1,
+              borderRadius: 10,
+              paddingHorizontal: 12,
+              paddingVertical: 10,
+              color: ui.text,
+            }}
+            multiline
+          />
+        </View>
+
         {/* Tasks */}
         {Object.keys(groups).map((task) => (
           <View key={task} style={styles.taskCard}>
@@ -326,7 +441,7 @@ export default function AppropriationDetail() {
                 </View>
               </View>
 
-              {/* Task toolbar (3 buttons, colored) */}
+              {/* Task toolbar */}
               <View style={styles.toolbar}>
                 <Pressable
                   style={[styles.toolBtn, styles.toolBlackOutline]}
@@ -424,7 +539,7 @@ export default function AppropriationDetail() {
         style={[
           styles.sheet,
           {
-            bottom: Math.max(16, insets.bottom + 16),
+            bottom: Math.max(20, insets.bottom + 20),
             paddingBottom: 10,
             paddingTop: 10,
           },
@@ -434,9 +549,9 @@ export default function AppropriationDetail() {
           <Text style={styles.sheetLabel}>Day total</Text>
           <Text style={styles.sheetValue}>{decToHHMM(totals.grand)}</Text>
         </View>
-        <Pressable style={styles.primary} onPress={finalize}>
+        <Pressable style={[styles.primary, saving && { opacity: 0.6 }]} onPress={finalize} disabled={saving}>
           <Ionicons name="checkmark-done-outline" size={18} color="#FFFFFF" />
-          <Text style={styles.primaryTxt}>Close DFR</Text>
+          <Text style={styles.primaryTxt}>{saving ? "Saving..." : "Close DFR"}</Text>
         </Pressable>
       </View>
 
@@ -492,7 +607,7 @@ export default function AppropriationDetail() {
           mode="date"
           display="calendar"
           onChange={(
-            event: React.ComponentProps<typeof DateTimePicker>["onChange"] extends (e: infer E, d: infer D) => any ? E : unknown,
+            _event: any,
             selectedDate?: Date | undefined
           ) => {
             setShowDatePicker(false);
@@ -586,7 +701,7 @@ const styles = StyleSheet.create({
   },
   taskPillTxt: { color: ui.text, fontSize: 12 },
 
-  // Task toolbar (3 buttons, colored)
+  // Task toolbar
   toolbar: {
     flexDirection: "row",
     alignItems: "center",
@@ -633,7 +748,7 @@ const styles = StyleSheet.create({
     marginRight: 10,
   },
   avatarTxt: { color: ui.text, fontSize: 12 },
-  laborName: { color: ui.text, fontSize: 13 }, // menor para “ornar”
+  laborName: { color: ui.text, fontSize: 13 },
   laborMeta: { color: ui.sub, fontSize: 11, marginTop: 2 },
 
   removeBtn: { marginRight: 6, padding: 6 },
@@ -646,17 +761,18 @@ const styles = StyleSheet.create({
     borderRadius: 8,
   },
   input: {
-    width: 100,
-    height: 40,
+    width: 94,
+    height: 38,
     borderColor: ui.border, borderWidth: 1,
     borderLeftWidth: 0, borderRightWidth: 0,
     textAlign: "center",
     color: ui.text,
     backgroundColor: ui.card,
-    paddingVertical: Platform.OS === "android" ? 6 : 8,
+    paddingVertical: Platform.OS === "android" ? 4 : 6,
     paddingHorizontal: 8,
-    lineHeight: 20,
+    lineHeight: Platform.OS === "android" ? 18 : 18,
     textAlignVertical: "center",
+    fontSize: 14,
   },
   hrs: { color: ui.sub, fontSize: 12, marginLeft: 8 },
 
