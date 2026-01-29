@@ -1,481 +1,325 @@
-import { Ionicons } from '@expo/vector-icons';
-import { useFocusEffect } from '@react-navigation/native';
-import { useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
-  DeviceEventEmitter,
+  SafeAreaView,
+  View,
+  Text,
   FlatList,
   Pressable,
   StyleSheet,
-  Text,
+  ActivityIndicator,
   TextInput,
-  View,
+  DeviceEventEmitter,
 } from 'react-native';
+import { useRouter } from 'expo-router';
+import { Ionicons } from '@expo/vector-icons';
 import { fetchJobcards } from '../services/api';
-import { syncJobcardPDFs, listLocalPDFs } from '../utils/pdfManager';
+import { readJobcardsCache } from '../utils/fsCache';
 
-type StatusType =
-  | 'PRELIMINARY JOBCARD CHECKED'
-  | 'PLANNING JOBCARD CHECKED'
-  | 'COMPLETED'
-  | 'OFFSHORE FIELD JOBCARD CHECKED';
-
-type Variant = 'light' | 'inverted';
-
-const theme = {
-  bg: '#F7F8FA',
-  surface: '#FFFFFF',
-  surface2: '#F1F3F6',
-  border: '#E5E7EB',
-  text: '#0E1111',
-  sub: '#475569',
-  black: '#000000',
-  blackText: '#FFFFFF',
-  pillLight: '#EEF1F6',
-  rippleDark: 'rgba(0,0,0,0.08)',
-  rippleLight: 'rgba(255,255,255,0.12)',
-  accentYellow: '#FFD600',
-  accentYellowBg: 'rgba(255,214,0,0.16)',
-};
-
-const STATUS_CARDS: Array<{
+type StatusCard = {
+  status: string;
   label: string;
   icon: keyof typeof Ionicons.glyphMap;
-  status: StatusType;
-  variant: Variant;
-}> = [
-  { label: 'Planning', icon: 'calendar-outline', status: 'PLANNING JOBCARD CHECKED', variant: 'light' },
-  { label: 'Offshore Checked', icon: 'checkmark-done-outline', status: 'OFFSHORE FIELD JOBCARD CHECKED', variant: 'inverted' }, // <- variant 'inverted' para preto
+};
+
+const STATUS_CARDS: StatusCard[] = [
+  { status: 'PLANNING JOBCARD CHECKED', label: 'Planning Checked', icon: 'calendar-outline' },
+  { status: 'OFFSHORE FIELD JOBCARD CHECKED', label: 'Offshore Checked', icon: 'checkmark-done-outline' },
 ];
+
+function normStatus(input?: string) {
+  return (input || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/[.]+$/g, '')
+    .toUpperCase();
+}
 
 export default function JobcardsScreen() {
   const router = useRouter();
 
-  const [loading, setLoading] = useState(true);
-  const [syncing, setSyncing] = useState(false);
   const [jobcards, setJobcards] = useState<any[]>([]);
-  const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<StatusType>('PLANNING JOBCARD CHECKED');
+  const [statusFilter, setStatusFilter] = useState<string>(STATUS_CARDS[0].status);
 
-  // NEW: local PDF tracking + banner
-  const [localPdfCount, setLocalPdfCount] = useState<number>(0);
-  const [lastSyncAt, setLastSyncAt] = useState<string | null>(null);
-  const [banner, setBanner] = useState<string | null>(null);
-  const bannerTimer = useRef<number | null>(null);
+  const [loading, setLoading] = useState(true);     // só para 1º load sem cache
+  const [updating, setUpdating] = useState(false);  // sync online (loader pequeno)
 
-  // helper to read count from listLocalPDFs() no matter the return shape
-  const extractCount = (val: any): number => {
-    if (Array.isArray(val)) return val.length;
-    if (val && typeof val === 'object') {
-      // try common shapes
-      if (typeof (val as any).length === 'number') return (val as any).length;
-      if (typeof (val as any).count === 'number') return (val as any).count;
-    }
-    return 0;
-  };
+  const [searchText, setSearchText] = useState('');
 
-  const refreshLocalPdfCount = useCallback(async () => {
-    try {
-      const res = await listLocalPDFs();
-      setLocalPdfCount(extractCount(res));
-    } catch {
-      // ignore silently
-    }
-  }, []);
-
-  useFocusEffect(
-    useCallback(() => {
-      let active = true;
-      (async () => {
-        setLoading(true);
-        try {
-          const data = await fetchJobcards();
-          if (active) setJobcards(data);
-          await refreshLocalPdfCount();
-        } finally {
-          if (active) setLoading(false);
-        }
-      })();
-      return () => {
-        active = false;
-        if (bannerTimer.current) {
-          clearTimeout(bannerTimer.current);
-          bannerTimer.current = null;
-        }
-      };
-    }, [refreshLocalPdfCount])
-  );
-
+  // Cache-first + refresh online
   useEffect(() => {
-    const sub = DeviceEventEmitter.addListener('jobcardUpdated', ({ id, status }) => {
-      setJobcards(prev =>
-        prev.map((jc: any) =>
-          jc.job_card_number === id || jc.id === id || jc.pk === id
-            ? { ...jc, jobcard_status: status }
-            : jc
-        )
-      );
+    let alive = true;
+
+    const load = async () => {
+      // 1) cache primeiro (pra não ficar vazio)
+      const cached = await readJobcardsCache();
+      if (!alive) return;
+
+      if (cached.length) {
+        setJobcards(cached);
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
+
+      // 2) online em background
+      setUpdating(true);
+      try {
+        const fresh = await fetchJobcards();
+        if (!alive) return;
+        if (Array.isArray(fresh) && fresh.length) {
+          setJobcards(fresh);
+        }
+      } catch {
+        // mantém cache
+      } finally {
+        if (alive) {
+          setUpdating(false);
+          setLoading(false);
+        }
+      }
+    };
+
+    load();
+
+    // Atualização por evento (ex: avançou status em outra tela)
+    const subscription = DeviceEventEmitter.addListener('jobcardsUpdated', async () => {
+      const cached = await readJobcardsCache();
+      if (alive && cached.length) setJobcards(cached);
+
+      setUpdating(true);
+      try {
+        const fresh = await fetchJobcards();
+        if (alive && Array.isArray(fresh)) setJobcards(fresh);
+      } finally {
+        if (alive) setUpdating(false);
+      }
     });
-    return () => sub.remove();
+
+    return () => {
+      alive = false;
+      subscription.remove();
+    };
   }, []);
+
+  const countsByStatus = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const sc of STATUS_CARDS) map[sc.status] = 0;
+
+    for (const jc of jobcards) {
+      const st = normStatus(jc?.jobcard_status);
+      if (map[st] !== undefined) map[st] += 1;
+    }
+    return map;
+  }, [jobcards]);
 
   const filteredJobcards = useMemo(() => {
-    return jobcards.filter(item => {
-      const status = item.jobcard_status?.toUpperCase() ?? '';
-      const matchesStatus = status === statusFilter;
-      const q = search.trim().toLowerCase();
-      const matchesSearch =
-        !q ||
-        item.job_card_number?.toLowerCase().includes(q) ||
-        item.discipline_code?.toLowerCase().includes(q);
-      return matchesStatus && matchesSearch;
-    });
-  }, [jobcards, search, statusFilter]);
+    const filterNorm = normStatus(statusFilter);
+    const query = searchText.trim().toLowerCase();
 
-  // DOWNLOAD PDFs
-  const handleDownloadPdfs = async () => {
-    setSyncing(true);
-    try {
-      await syncJobcardPDFs();
-      const res = await listLocalPDFs();
-      const count = extractCount(res);
-      setLocalPdfCount(count);
-      setLastSyncAt(new Date().toLocaleString());
-      setBanner(`Downloaded PDFs • Total stored: ${count}`);
-      if (bannerTimer.current) clearTimeout(bannerTimer.current);
-      bannerTimer.current = setTimeout(() => setBanner(null), 2500);
-    } finally {
-      setSyncing(false);
+    let list = jobcards.filter((jc) => normStatus(jc?.jobcard_status) === filterNorm);
+
+    if (query) {
+      list = list.filter((jc) => {
+        const jobNo = (jc?.job_card_number || '').toString().toLowerCase();
+        const title = (jc?.job_title || '').toString().toLowerCase();
+        return jobNo.includes(query) || title.includes(query);
+      });
     }
-  };
 
-  if (loading) {
-    return (
-      <View style={styles.center}>
-        <ActivityIndicator size="large" color={theme.black} />
-      </View>
-    );
-  }
+    return list;
+  }, [jobcards, statusFilter, searchText]);
 
-  const renderItem = ({ item }: { item: any }) => {
-    const status = (item.jobcard_status || '').toUpperCase();
-    const isCompleted = status === 'COMPLETED';
-    const isPlanning = status === 'PLANNING JOBCARD CHECKED';
-    const isPreliminary = status === 'PRELIMINARY JOBCARD CHECKED';
+  const renderStatusCard = ({ item }: { item: StatusCard }) => {
+    const isActive = statusFilter === item.status;
+    const count = countsByStatus[item.status] ?? 0;
 
     return (
       <Pressable
-        onPress={async () => {
-          await syncJobcardPDFs();
-          await refreshLocalPdfCount();
-          router.push({ pathname: '/offshore_jobcard_check', params: { jobcard: JSON.stringify(item) } });
-        }}
-        android_ripple={{ color: theme.rippleDark }}
-        style={({ pressed }) => [styles.rowCard, { transform: [{ scale: pressed ? 0.995 : 1 }] }]}
-        accessibilityRole="button"
-        accessibilityLabel={`Open ${item.job_card_number || 'jobcard'}`}
+        onPress={() => setStatusFilter(item.status)}
+        style={[
+          styles.statusCard,
+          isActive ? styles.statusCardActive : styles.statusCardInactive,
+        ]}
       >
-        <View style={[styles.iconWrap, { backgroundColor: theme.surface2 }]}>
-          <Ionicons name="document-outline" size={18} color={theme.black} />
-        </View>
-
-        <View style={{ flex: 1 }}>
-          <Text style={styles.title}>{item.job_card_number || 'No Number'}</Text>
-          <Text style={styles.meta}>
-            Start: {item.start ? new Date(item.start).toLocaleDateString() : 'No Date'} •
-            {' '}Finish: {item.finish ? new Date(item.finish).toLocaleDateString() : 'No Date'}
-          </Text>
-          <Text style={styles.meta}>Discipline: {item.discipline_code || '—'}</Text>
-
-          <View style={{ marginTop: 8 }}>
-            <View
-              style={[
-                styles.badge,
-                isCompleted ? styles.badgeBlack :
-                isPreliminary ? styles.badgeYellow :
-                isPlanning ? styles.badgeLight : styles.badgeOutline,
-              ]}
-            >
-              <Text
-                style={[
-                  styles.badgeText,
-                  isCompleted ? { color: theme.blackText } :
-                  isPreliminary ? { color: theme.text } : { color: theme.text },
-                ]}
-                numberOfLines={1}
-              >
-                {item.jobcard_status || 'Unknown'}
-              </Text>
-            </View>
-          </View>
-        </View>
-
-        <Ionicons name="chevron-forward" size={18} color={theme.sub} />
+        <Ionicons
+          name={item.icon}
+          size={18}
+          color={isActive ? '#fff' : '#000'}
+          style={{ marginBottom: 6 }}
+        />
+        <Text style={[styles.statusLabel, { color: isActive ? '#fff' : '#000' }]}>
+          {item.label}
+        </Text>
+        <Text style={[styles.statusCount, { color: isActive ? '#fff' : '#000' }]}>
+          {count}
+        </Text>
       </Pressable>
     );
   };
 
   return (
-    <View style={styles.container}>
-      {/* Toast banner */}
-      {banner && (
-        <View style={styles.banner}>
-          <Ionicons name="cloud-download-outline" size={16} color={theme.blackText} />
-          <Text style={styles.bannerText}>{banner}</Text>
-        </View>
-      )}
-
-      {/* Status cards */}
-      <View style={styles.statusRow}>
-        {STATUS_CARDS.map(card => {
-          const count = jobcards.filter(
-            jc => (jc.jobcard_status?.toUpperCase() || '') === card.status
-          ).length;
-          const inverted = card.variant === 'inverted';
-          return (
-            <View
-              key={card.label}
-              style={[
-                styles.statusCard,
-                inverted
-                  ? { backgroundColor: theme.black, borderColor: theme.black }
-                  : { backgroundColor: theme.surface, borderColor: theme.border },
-              ]}
-            >
-              <View
-                style={[
-                  styles.statusIcon,
-                  inverted
-                    ? { backgroundColor: 'rgba(255,255,255,0.1)' }
-                    : { backgroundColor: theme.surface2 },
-                ]}
-              >
-                <Ionicons
-                  name={card.icon}
-                  size={18}
-                  color={inverted ? theme.blackText : theme.black}
-                />
-              </View>
-              <Text style={[styles.statusValue, { color: inverted ? theme.blackText : theme.text }]}>{count}</Text>
-              <Text style={[styles.statusLabel, { color: inverted ? 'rgba(255,255,255,0.85)' : theme.sub }]} numberOfLines={1}>
-                {card.label}
-              </Text>
-            </View>
-          );
-        })}
+    <SafeAreaView style={styles.safe}>
+      <View style={styles.header}>
+        <Text style={styles.title}>Offshore Field Check</Text>
+        <Text style={styles.subtitle}>Review Jobcards by status</Text>
       </View>
 
-      {/* Search + Download PDFs */}
       <View style={styles.searchRow}>
-        <View style={styles.searchIcon}>
-          <Ionicons name="search" size={18} color="#9ba4ae" />
+        <View style={styles.searchBox}>
+          <Ionicons name="search-outline" size={16} color="#444" style={{ marginRight: 8 }} />
+          <TextInput
+            value={searchText}
+            onChangeText={setSearchText}
+            placeholder="Search jobcard..."
+            placeholderTextColor="#666"
+            style={styles.searchInput}
+          />
         </View>
-        <TextInput
-          style={styles.searchInput}
-          placeholder="Search jobcard..."
-          value={search}
-          onChangeText={setSearch}
-          autoCapitalize="none"
-          placeholderTextColor="#9ba4ae"
-        />
 
         <Pressable
-          onPress={handleDownloadPdfs}
-          android_ripple={{ color: theme.rippleLight }}
-          disabled={syncing}
-          accessibilityRole="button"
-          accessibilityLabel="Download PDFs"
-          style={({ pressed }) => [styles.syncButton, { opacity: syncing || pressed ? 0.9 : 1 }]}
+          style={styles.downloadButton}
+          onPress={() => router.push('/offshore_jobcard_check')}
         >
-          {syncing ? (
-            <ActivityIndicator size="small" color={theme.blackText} />
-          ) : (
-            <Ionicons name="cloud-download-outline" size={18} color={theme.blackText} />
-          )}
-          <Text style={styles.syncText}>{syncing ? 'Downloading...' : 'Download PDFs'}</Text>
+          <Ionicons name="download-outline" size={18} color="#fff" />
         </Pressable>
       </View>
 
-      {/* Local PDFs summary */}
       <View style={styles.localRow}>
-        <Text style={styles.localText}>
-          <Text style={{ fontWeight: '900' }}>{localPdfCount}</Text> PDFs stored locally
-          {lastSyncAt ? ` • Last sync: ${lastSyncAt}` : ''}
+        <Text style={styles.localCount}>
+          {filteredJobcards.length} jobcards
         </Text>
+
+        {updating && (
+          <View style={styles.syncPill}>
+            <ActivityIndicator size="small" color="#0E1111" />
+            <Text style={styles.syncPillText}>Loading…</Text>
+          </View>
+        )}
       </View>
 
-      {/* Filter chips */}
-      <View style={styles.filterRow}>
-        {STATUS_CARDS.map(card => {
-          const active = statusFilter === card.status;
-          const isOffshore = card.status === 'OFFSHORE FIELD JOBCARD CHECKED';
-          const activeStyle = isOffshore
-            ? { backgroundColor: theme.accentYellow, borderColor: theme.accentYellow }
-            : card.status === 'PRELIMINARY JOBCARD CHECKED'
-            ? { backgroundColor: theme.accentYellow, borderColor: theme.accentYellow }
-            : card.status === 'PLANNING JOBCARD CHECKED'
-            ? { backgroundColor: theme.pillLight, borderColor: theme.border }
-            : { backgroundColor: theme.black, borderColor: theme.black };
-          const activeText = isOffshore
-            ? { color: theme.text }
-            : card.status === 'PRELIMINARY JOBCARD CHECKED'
-            ? { color: theme.text }
-            : card.status === 'PLANNING JOBCARD CHECKED'
-            ? { color: theme.text }
-            : { color: theme.blackText };
-
-          return (
-            <Pressable
-              key={card.label}
-              onPress={() => setStatusFilter(card.status as StatusType)}
-              android_ripple={{ color: theme.rippleDark }}
-              style={[
-                styles.chip,
-                active
-                  ? activeStyle
-                  : { backgroundColor: theme.pillLight, borderColor: theme.border },
-              ]}
-            >
-              <Text style={[styles.chipText, active ? activeText : { color: theme.text }]}>
-                {card.label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </View>
-
-      <Text style={styles.header}>Total Jobcards: {filteredJobcards.length}</Text>
+      <FlatList
+        data={STATUS_CARDS}
+        horizontal
+        keyExtractor={(item) => item.status}
+        renderItem={renderStatusCard}
+        contentContainerStyle={{ paddingHorizontal: 16 }}
+        showsHorizontalScrollIndicator={false}
+        style={{ marginBottom: 12 }}
+      />
 
       <FlatList
         data={filteredJobcards}
-        keyExtractor={(item, index) =>
-          String(item.job_card_number ?? item.id ?? item.pk ?? index)
-        }
-        renderItem={renderItem}
-        contentContainerStyle={{ paddingBottom: 16 }}
+        keyExtractor={(item) => item?.id?.toString() ?? item?.job_card_number?.toString() ?? Math.random().toString()}
+        contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 20 }}
+        ListEmptyComponent={() => (
+          <View style={{ paddingTop: 24, alignItems: 'center' }}>
+            {loading ? <ActivityIndicator size="large" color="#000" /> : null}
+            <Text style={{ marginTop: 12, color: '#444', fontWeight: '700' }}>
+              {loading ? 'Loading jobcards…' : 'No jobcards in this status.'}
+            </Text>
+          </View>
+        )}
+        renderItem={({ item }) => (
+          <Pressable
+            style={styles.card}
+            onPress={() => router.push({ pathname: '/jobcard-detail', params: { jobcard: JSON.stringify(item) } })}
+          >
+            <View style={{ flex: 1 }}>
+              <Text style={styles.cardTitle} numberOfLines={1}>
+                {item.job_card_number}
+              </Text>
+              <Text style={styles.cardSubtitle} numberOfLines={1}>
+                {item.job_title || 'No title'}
+              </Text>
+            </View>
+            <Ionicons name="chevron-forward" size={18} color="#777" />
+          </Pressable>
+        )}
       />
-    </View>
+    </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: theme.bg, padding: 18 },
-  center: { flex: 1, justifyContent: 'center', alignItems: 'center' },
-  header: { fontSize: 15, fontWeight: '900', color: theme.text, marginBottom: 8, letterSpacing: 0.2 },
+  safe: { flex: 1, backgroundColor: '#F7F8FA' },
 
-  // Toast banner
-  banner: {
-    position: 'absolute',
-    top: 10,
-    left: 18,
-    right: 18,
-    zIndex: 10,
-    backgroundColor: theme.black,
-    borderRadius: 12,
-    paddingVertical: 10,
-    paddingHorizontal: 12,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  bannerText: { color: theme.blackText, fontSize: 13, fontWeight: '900', letterSpacing: 0.2 },
+  header: { paddingHorizontal: 18, paddingTop: 10, paddingBottom: 8 },
+  title: { fontSize: 22, fontWeight: '900', color: '#0E1111' },
+  subtitle: { marginTop: 4, fontSize: 13, fontWeight: '700', color: '#475569' },
 
-  // Status cards
-  statusRow: { flexDirection: 'row', gap: 12, marginBottom: 18, paddingTop: 40 /* space for banner */ },
-  statusCard: {
+  searchRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 18, marginTop: 10 },
+  searchBox: {
     flex: 1,
-    borderRadius: 16,
-    borderWidth: 1,
-    padding: 14,
-    alignItems: 'flex-start',
-    justifyContent: 'center',
-  },
-  statusIcon: {
-    width: 30, height: 30, borderRadius: 8,
-    alignItems: 'center', justifyContent: 'center',
-    marginBottom: 8,
-  },
-  statusValue: { fontSize: 20, fontWeight: '900', marginBottom: 2, letterSpacing: 0.2 },
-  statusLabel: { fontSize: 12, fontWeight: '800', letterSpacing: 0.2, textTransform: 'uppercase' },
-
-  // Search + Download PDFs
-  searchRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 8 },
-  searchIcon: { position: 'absolute', left: 14, zIndex: 1 },
-  searchInput: {
-    flex: 1,
-    backgroundColor: theme.surface,
-    borderRadius: 12,
-    paddingLeft: 40,
-    paddingRight: 12,
-    paddingVertical: 10,
-    borderWidth: 1,
-    borderColor: theme.border,
-    fontSize: 15,
-    color: theme.text,
-  },
-  syncButton: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    backgroundColor: theme.black,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    borderRadius: 999,
-    marginLeft: 8,
-  },
-  syncText: { color: theme.blackText, fontSize: 13, fontWeight: '900', letterSpacing: 0.2 },
-
-  // Local PDFs summary
-  localRow: { marginBottom: 10 },
-  localText: { fontSize: 12, color: theme.sub, fontWeight: '800' },
-
-  // Filter chips
-  filterRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap' },
-  chip: {
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 999,
-    marginRight: 8,
-    marginBottom: 8,
     borderWidth: 1,
+    borderColor: '#E5E7EB',
   },
-  chipText: { fontSize: 13, fontWeight: '900', letterSpacing: 0.2 },
+  searchInput: { flex: 1, color: '#0E1111', fontWeight: '700' },
 
-  // List rows
-  rowCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    backgroundColor: theme.surface,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: theme.border,
-    paddingVertical: 14,
-    paddingHorizontal: 14,
-    marginBottom: 10,
-  },
-  iconWrap: {
+  downloadButton: {
+    marginLeft: 10,
+    backgroundColor: '#000',
     width: 44,
     height: 44,
-    borderRadius: 12,
+    borderRadius: 14,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  title: { fontSize: 17, fontWeight: '900', letterSpacing: 0.2, color: theme.text },
-  meta: { fontSize: 13, color: theme.sub, fontWeight: '700', marginTop: 2 },
 
-  // Badges
-  badge: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+  localRow: {
+    paddingHorizontal: 18,
+    marginTop: 10,
+    marginBottom: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  localCount: { fontSize: 12, fontWeight: '900', color: '#475569' },
+
+  syncPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#EEF1F6',
     borderRadius: 999,
-    alignSelf: 'flex-start',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+  },
+  syncPillText: { fontSize: 12, fontWeight: '900', color: '#0E1111' },
+
+  statusCard: {
+    width: 140,
+    marginRight: 12,
+    borderRadius: 16,
+    paddingVertical: 14,
+    paddingHorizontal: 12,
+    alignItems: 'center',
     borderWidth: 1,
   },
-  badgeBlack: { backgroundColor: theme.black, borderColor: theme.black },
-  badgeYellow: { backgroundColor: theme.accentYellow, borderColor: theme.accentYellow },
-  badgeLight: { backgroundColor: theme.pillLight, borderColor: theme.border },
-  badgeOutline: { backgroundColor: theme.surface, borderColor: theme.border },
-  badgeText: { fontSize: 12, fontWeight: '900', letterSpacing: 0.2 },
+  statusCardActive: { backgroundColor: '#000', borderColor: '#000' },
+  statusCardInactive: { backgroundColor: '#fff', borderColor: '#E5E7EB' },
+
+  statusLabel: { fontSize: 12, fontWeight: '900', textAlign: 'center' },
+  statusCount: { marginTop: 4, fontSize: 18, fontWeight: '900' },
+
+  card: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#E5E7EB',
+    padding: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 10,
+    gap: 12,
+  },
+  cardTitle: { fontSize: 16, fontWeight: '900', color: '#0E1111' },
+  cardSubtitle: { marginTop: 4, fontSize: 12, fontWeight: '700', color: '#475569' },
 });

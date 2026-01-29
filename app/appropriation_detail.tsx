@@ -1,3 +1,4 @@
+// app/appropriation_detail.tsx
 import React, { useEffect, useMemo, useState } from "react";
 import {
   View,
@@ -17,7 +18,12 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { fetchJobcardManpowers, postCloseDFR } from "../services/api";
 import DateTimePicker from "@react-native-community/datetimepicker";
-import AsyncStorage from '@react-native-async-storage/async-storage';
+
+// ✅ NÃO usar AsyncStorage aqui (evita SQLITE_FULL)
+import {
+  readJobcardManpowersCache,
+  writeJobcardManpowersCache,
+} from "../utils/fsCache";
 
 type Grouped = Record<string, Array<any>>;
 
@@ -107,7 +113,7 @@ function flattenGroupsToItems(groups: Record<string, Array<any>>) {
   Object.entries(groups).forEach(([task, arr]) => {
     arr.forEach((it) => {
       const hoursDec = Number(it.worked_hours) || 0;
-      if (hoursDec <= 0) return; // ignore zero-hour rows (mude se quiser salvar mesmo 0h)
+      if (hoursDec <= 0) return; // ignora 0h (mantido)
       items.push({
         task_description: task,
         task_order: it.task_order ?? null,
@@ -149,25 +155,22 @@ export default function AppropriationDetail() {
 
   useEffect(() => {
     (async () => {
-      let res;
+      let res: any = null;
+
       try {
-        // Tenta buscar online
+        // ✅ online
         res = await fetchJobcardManpowers(jobcardNumber);
-        await AsyncStorage.setItem(
-          `jobcard_manpowers_${jobcardNumber}`,
-          JSON.stringify(res)
-        );
+
+        // ✅ cache no FileSystem (não SQLite)
+        await writeJobcardManpowersCache(String(jobcardNumber), res);
       } catch (err) {
-        // Se falhar, busca local
-        const raw = await AsyncStorage.getItem(`jobcard_manpowers_${jobcardNumber}`);
-        if (raw) {
-          res = JSON.parse(raw);
+        // ✅ offline: cache no FileSystem
+        const cached = await readJobcardManpowersCache(String(jobcardNumber));
+        if (cached) {
+          res = cached;
         } else {
           setLoading(false);
-          Alert.alert(
-            "Offline",
-            "No local data available for this jobcard."
-          );
+          Alert.alert("Offline", "No local data available for this jobcard.");
           return;
         }
       }
@@ -201,9 +204,7 @@ export default function AppropriationDetail() {
 
       // Catálogo global de labors
       const fromApi = Array.isArray(res.all_labors) ? res.all_labors : [];
-      const rawList = fromApi.length
-        ? fromApi
-        : Array.from(uniqueFromJobcard);
+      const rawList = fromApi.length ? fromApi : Array.from(uniqueFromJobcard);
 
       const uniqueCatalog: string[] = Array.from(
         new Set<string>(
@@ -242,7 +243,7 @@ export default function AppropriationDetail() {
   const onFocusInput = (task: string, idx: number) => {
     const key = `${task}__${idx}`;
     const currentDec = Number(groups[task][idx].worked_hours) || 0;
-    setEditing((m) => ({ ...m, [key]: decToHHMM(currentDec) })); // mostra HH:MM
+    setEditing((m) => ({ ...m, [key]: decToHHMM(currentDec) }));
   };
 
   const onChangeInput = (task: string, idx: number, value: string) => {
@@ -288,7 +289,6 @@ export default function AppropriationDetail() {
 
   // ====== add labor to task (from global catalog) ======
   const addLaborToTask = (task: string, labor: string) => {
-    // herda metadados do primeiro item da task
     const base = groups[task]?.[0] || {};
     const newItem = {
       jobcard_number: base.jobcard_number || meta?.jobcard || "",
@@ -309,7 +309,6 @@ export default function AppropriationDetail() {
     setSearch("");
   };
 
-  // Catálogo filtrado somente pela busca
   const filteredCatalog = useMemo(() => {
     if (!modalOpen) return [];
     return catalog.filter((c) =>
@@ -317,7 +316,7 @@ export default function AppropriationDetail() {
     );
   }, [catalog, search, modalOpen]);
 
-  // Finalizar DFR (envia a data selecionada + items + notes + snapshot)
+  // Finalizar DFR
   const finalize = async () => {
     const ymd = new Date(date.getTime() - date.getTimezoneOffset() * 60000)
       .toISOString()
@@ -333,7 +332,6 @@ export default function AppropriationDetail() {
 
     try {
       setSaving(true);
-      // postCloseDFR(jobcardNumber, report_date, items, notes?, snapshot?)
       const dfr = await postCloseDFR(jobcardNumber, ymd, items, notes, snapshot);
       Alert.alert("Daily Field Report", `Created ${dfr?.dfr_number || "DFR-XXXX"}`);
       router.back();
@@ -424,7 +422,6 @@ export default function AppropriationDetail() {
           <View key={task} style={styles.taskCard}>
             <View style={styles.spine} />
             <View style={{ flex: 1, padding: 14 }}>
-              {/* Task header + actions */}
               <View style={styles.taskHead}>
                 <View style={styles.taskIcon}>
                   <Ionicons name="list-outline" size={16} color={ui.text} />
@@ -441,7 +438,6 @@ export default function AppropriationDetail() {
                 </View>
               </View>
 
-              {/* Task toolbar */}
               <View style={styles.toolbar}>
                 <Pressable
                   style={[styles.toolBtn, styles.toolBlackOutline]}
@@ -468,7 +464,6 @@ export default function AppropriationDetail() {
                 </Pressable>
               </View>
 
-              {/* Labor rows */}
               {groups[task].map((it, idx) => {
                 const key = `${task}__${idx}`;
                 const editingVal = editing[key];
@@ -478,10 +473,15 @@ export default function AppropriationDetail() {
                     : decToHHMM(Number(it.worked_hours) || 0);
 
                 return (
-                  <View key={`${it.direct_labor}-${idx}-${it._instance ?? 0}`} style={styles.row}>
+                  <View
+                    key={`${it.direct_labor}-${idx}-${it._instance ?? 0}`}
+                    style={styles.row}
+                  >
                     <View style={styles.dent} />
                     <View style={styles.avatar}>
-                      <Text style={styles.avatarTxt}>{initials(it.direct_labor)}</Text>
+                      <Text style={styles.avatarTxt}>
+                        {initials(it.direct_labor)}
+                      </Text>
                     </View>
 
                     <View style={{ flex: 1 }}>
@@ -493,22 +493,35 @@ export default function AppropriationDetail() {
                       </Text>
                     </View>
 
-                    {/* remove row */}
-                    <Pressable onPress={() => removeLaborRow(task, idx)} style={styles.removeBtn}>
-                      <Ionicons name="close-circle-outline" size={18} color={ui.sub} />
+                    <Pressable
+                      onPress={() => removeLaborRow(task, idx)}
+                      style={styles.removeBtn}
+                    >
+                      <Ionicons
+                        name="close-circle-outline"
+                        size={18}
+                        color={ui.sub}
+                      />
                     </Pressable>
 
                     <View style={styles.stepper}>
                       <Pressable
                         onPress={() => bump(task, idx, -STEP_DEC)}
-                        style={[styles.stepBtn, { borderTopRightRadius: 0, borderBottomRightRadius: 0 }]}
+                        style={[
+                          styles.stepBtn,
+                          { borderTopRightRadius: 0, borderBottomRightRadius: 0 },
+                        ]}
                       >
                         <Ionicons name="remove" size={16} color={ui.text} />
                       </Pressable>
 
                       <TextInput
                         style={styles.input}
-                        keyboardType={Platform.OS === "ios" ? "numbers-and-punctuation" : "numeric"}
+                        keyboardType={
+                          Platform.OS === "ios"
+                            ? "numbers-and-punctuation"
+                            : "numeric"
+                        }
                         value={display}
                         onFocus={() => onFocusInput(task, idx)}
                         onChangeText={(v) => onChangeInput(task, idx, v)}
@@ -519,7 +532,10 @@ export default function AppropriationDetail() {
 
                       <Pressable
                         onPress={() => bump(task, idx, +STEP_DEC)}
-                        style={[styles.stepBtn, { borderTopLeftRadius: 0, borderBottomLeftRadius: 0 }]}
+                        style={[
+                          styles.stepBtn,
+                          { borderTopLeftRadius: 0, borderBottomLeftRadius: 0 },
+                        ]}
                       >
                         <Ionicons name="add" size={16} color={ui.text} />
                       </Pressable>
@@ -534,7 +550,7 @@ export default function AppropriationDetail() {
         ))}
       </ScrollView>
 
-      {/* Sticky bottom bar (compact & raised) */}
+      {/* Sticky bottom bar */}
       <View
         style={[
           styles.sheet,
@@ -549,14 +565,23 @@ export default function AppropriationDetail() {
           <Text style={styles.sheetLabel}>Day total</Text>
           <Text style={styles.sheetValue}>{decToHHMM(totals.grand)}</Text>
         </View>
-        <Pressable style={[styles.primary, saving && { opacity: 0.6 }]} onPress={finalize} disabled={saving}>
+        <Pressable
+          style={[styles.primary, saving && { opacity: 0.6 }]}
+          onPress={finalize}
+          disabled={saving}
+        >
           <Ionicons name="checkmark-done-outline" size={18} color="#FFFFFF" />
           <Text style={styles.primaryTxt}>{saving ? "Saving..." : "Close DFR"}</Text>
         </Pressable>
       </View>
 
       {/* Add Labor Modal */}
-      <Modal visible={!!modalOpen} transparent animationType="fade" onRequestClose={() => setModalOpen(null)}>
+      <Modal
+        visible={!!modalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setModalOpen(null)}
+      >
         <View style={styles.modalBg}>
           <View style={styles.modalCard}>
             <View style={styles.modalHeader}>
@@ -606,10 +631,7 @@ export default function AppropriationDetail() {
           value={date}
           mode="date"
           display="calendar"
-          onChange={(
-            _event: any,
-            selectedDate?: Date | undefined
-          ) => {
+          onChange={(_event: any, selectedDate?: Date | undefined) => {
             setShowDatePicker(false);
             if (selectedDate) setDate(selectedDate);
           }}
@@ -623,7 +645,6 @@ const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: ui.bg },
   center: { justifyContent: "center", alignItems: "center" },
 
-  // Header
   header: {
     flexDirection: "row",
     alignItems: "center",
@@ -635,28 +656,38 @@ const styles = StyleSheet.create({
     backgroundColor: ui.card,
   },
   backBtn: {
-    width: 36, height: 36, borderRadius: 10,
+    width: 36,
+    height: 36,
+    borderRadius: 10,
     backgroundColor: ui.card2,
-    alignItems: "center", justifyContent: "center",
-    borderColor: ui.border, borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    borderColor: ui.border,
+    borderWidth: 1,
   },
   title: { color: ui.text, fontSize: 16, letterSpacing: 0.2 },
   subtitle: { color: ui.sub, fontSize: 12, marginTop: 2 },
   tag: {
-    flexDirection: "row", alignItems: "center", gap: 6,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
     backgroundColor: ui.card2,
-    paddingHorizontal: 12, paddingVertical: 8,
-    borderRadius: 999, borderColor: ui.border, borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 999,
+    borderColor: ui.border,
+    borderWidth: 1,
   },
   tagTxt: { color: ui.text, fontSize: 12 },
 
-  // Hero
   hero: {
     backgroundColor: ui.card,
-    borderColor: ui.border, borderWidth: 1,
+    borderColor: ui.border,
+    borderWidth: 1,
     borderRadius: 16,
     padding: 16,
-    flexDirection: "row", alignItems: "center",
+    flexDirection: "row",
+    alignItems: "center",
     justifyContent: "space-between",
     margin: 16,
     marginBottom: 6,
@@ -665,43 +696,60 @@ const styles = StyleSheet.create({
   heroTitle: { color: ui.text, fontSize: 18 },
   heroSub: { color: ui.sub, fontSize: 12 },
   heroBadge: {
-    flexDirection: "row", alignItems: "center", gap: 6,
-    backgroundColor: ui.glass, borderRadius: 999,
-    paddingHorizontal: 12, paddingVertical: 6,
-    borderColor: ui.border, borderWidth: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: ui.glass,
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderColor: ui.border,
+    borderWidth: 1,
   },
   heroBadgeTxt: { color: ui.text, fontSize: 12 },
 
-  // Task card
   taskCard: {
     flexDirection: "row",
     backgroundColor: ui.card,
     borderRadius: 16,
     overflow: "hidden",
-    borderColor: ui.border, borderWidth: 1,
-    marginHorizontal: 16, marginTop: 12,
+    borderColor: ui.border,
+    borderWidth: 1,
+    marginHorizontal: 16,
+    marginTop: 12,
   },
   spine: { width: 6, backgroundColor: ui.black },
 
   taskHead: {
-    flexDirection: "row", alignItems: "center",
-    marginBottom: 10, gap: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    marginBottom: 10,
+    gap: 8,
   },
   taskIcon: {
-    width: 26, height: 26, borderRadius: 7,
-    alignItems: "center", justifyContent: "center",
-    backgroundColor: ui.card2, borderColor: ui.border, borderWidth: 1,
+    width: 26,
+    height: 26,
+    borderRadius: 7,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: ui.card2,
+    borderColor: ui.border,
+    borderWidth: 1,
   },
   taskTitle: { color: ui.text, fontSize: 15, flex: 1 },
   taskPill: {
-    flexDirection: "row", alignItems: "center", gap: 6,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
     backgroundColor: ui.glass,
-    paddingHorizontal: 10, paddingVertical: 6,
-    borderRadius: 999, borderColor: ui.border, borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderColor: ui.border,
+    borderWidth: 1,
   },
   taskPillTxt: { color: ui.text, fontSize: 12 },
 
-  // Task toolbar
   toolbar: {
     flexDirection: "row",
     alignItems: "center",
@@ -718,33 +766,29 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     borderWidth: 1,
   },
-  toolBlackOutline: {
-    backgroundColor: ui.card,
-    borderColor: ui.black,
-  },
-  toolBlue: {
-    backgroundColor: ui.blueSoft,
-    borderColor: ui.blueBorder,
-  },
-  toolRed: {
-    backgroundColor: ui.redSoft,
-    borderColor: ui.redBorder,
-  },
+  toolBlackOutline: { backgroundColor: ui.card, borderColor: ui.black },
+  toolBlue: { backgroundColor: ui.blueSoft, borderColor: ui.blueBorder },
+  toolRed: { backgroundColor: ui.redSoft, borderColor: ui.redBorder },
   toolTxt: { color: ui.text, fontSize: 12 },
   toolTxtDark: { color: ui.black, fontSize: 12 },
 
-  // Labor row
   row: {
     flexDirection: "row",
     alignItems: "center",
     paddingVertical: 10,
-    borderTopColor: ui.border, borderTopWidth: 1,
+    borderTopColor: ui.border,
+    borderTopWidth: 1,
   },
   dent: { width: 10 },
   avatar: {
-    width: 30, height: 30, borderRadius: 8,
-    backgroundColor: ui.card2, borderColor: ui.border, borderWidth: 1,
-    alignItems: "center", justifyContent: "center",
+    width: 30,
+    height: 30,
+    borderRadius: 8,
+    backgroundColor: ui.card2,
+    borderColor: ui.border,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
     marginRight: 10,
   },
   avatarTxt: { color: ui.text, fontSize: 12 },
@@ -756,15 +800,19 @@ const styles = StyleSheet.create({
   stepper: { flexDirection: "row", alignItems: "center", marginLeft: 4 },
   stepBtn: {
     backgroundColor: ui.card2,
-    borderColor: ui.border, borderWidth: 1,
-    paddingHorizontal: 10, paddingVertical: 8,
+    borderColor: ui.border,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
     borderRadius: 8,
   },
   input: {
     width: 94,
     height: 38,
-    borderColor: ui.border, borderWidth: 1,
-    borderLeftWidth: 0, borderRightWidth: 0,
+    borderColor: ui.border,
+    borderWidth: 1,
+    borderLeftWidth: 0,
+    borderRightWidth: 0,
     textAlign: "center",
     color: ui.text,
     backgroundColor: ui.card,
@@ -776,7 +824,6 @@ const styles = StyleSheet.create({
   },
   hrs: { color: ui.sub, fontSize: 12, marginLeft: 8 },
 
-  // Sticky total bar
   sheet: {
     position: "absolute",
     left: 12,
@@ -798,7 +845,6 @@ const styles = StyleSheet.create({
   sheetLabel: { color: ui.sub, fontSize: 12 },
   sheetValue: { color: ui.text, fontSize: 18, marginTop: 2 },
 
-  // Black CTA
   primary: {
     flexDirection: "row",
     alignItems: "center",
@@ -810,7 +856,6 @@ const styles = StyleSheet.create({
   },
   primaryTxt: { color: "#FFFFFF", fontSize: 14 },
 
-  // Modal
   modalBg: {
     flex: 1,
     backgroundColor: "rgba(0,0,0,0.25)",

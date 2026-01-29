@@ -2,6 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useEffect, useMemo, useState } from 'react';
+import { patchJobcardStatusInCache } from "../utils/fsCache";
 import {
   Alert,
   DeviceEventEmitter,
@@ -15,6 +16,7 @@ import {
 } from 'react-native';
 import { postJobcardAdvance } from '../services/api';
 import { openLocalPDF, syncJobcardPDFs, listLocalPDFs } from '../utils/pdfManager';
+import { readJobcardsCache, writeJobcardsCache } from '../utils/fsCache';
 
 type PendingAction = { type: 'advance'; jobcardId: string; payload?: any; ts: number };
 const PENDING_KEY = 'pending_jobcard_actions';
@@ -31,28 +33,94 @@ const theme = {
   pillLight: '#EEF1F6',
   rippleDark: 'rgba(0,0,0,0.08)',
   rippleLight: 'rgba(255,255,255,0.12)',
-  accentYellow: '#FFD600',                // Preliminary
+  accentYellow: '#FFD600',
   accentYellowBg: 'rgba(255,214,0,0.16)',
 };
+
+type CanonStatus =
+  | 'NOT CHECKED'
+  | 'PRELIMINARY JOBCARD CHECKED'
+  | 'DED JOBCARD CHECKED'
+  | 'AFC JOBCARD CHECKED'
+  | 'PLANNING JOBCARD CHECKED'
+  | 'OFFSHORE FIELD JOBCARD CHECKED'
+  | 'RELEASED FOR EXECUTION'
+  | 'JOBCARD FINALIZED'
+  | 'CANCELED';
+
+function normalizeStatus(input?: string): CanonStatus {
+  const s = (input || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/[.]+$/g, '')
+    .toUpperCase();
+
+  const map: Record<string, CanonStatus> = {
+    '': 'NOT CHECKED',
+    'NO CHECKED': 'NOT CHECKED',
+    'NOT CHECKED': 'NOT CHECKED',
+    'OPEN': 'NOT CHECKED',
+
+    'PRELIMINARY JOBCARD CHECKED': 'PRELIMINARY JOBCARD CHECKED',
+    'PRELIMINARY CHECKED': 'PRELIMINARY JOBCARD CHECKED',
+
+    'DED JOBCARD CHECKED': 'DED JOBCARD CHECKED',
+    'DED CHECKED': 'DED JOBCARD CHECKED',
+
+    'AFC JOBCARD CHECKED': 'AFC JOBCARD CHECKED',
+    'AFC CHECKED': 'AFC JOBCARD CHECKED',
+
+    'PLANNING JOBCARD CHECKED': 'PLANNING JOBCARD CHECKED',
+    'PLANNING CHECKED': 'PLANNING JOBCARD CHECKED',
+
+    'OFFSHORE FIELD JOBCARD CHECKED': 'OFFSHORE FIELD JOBCARD CHECKED',
+    'OFFSHORE CHECKED': 'OFFSHORE FIELD JOBCARD CHECKED',
+
+    'RELEASED FOR EXECUTION': 'RELEASED FOR EXECUTION',
+    'RELEASED FOR EXECUTE': 'RELEASED FOR EXECUTION',
+    'APPROVED TO EXECUTE': 'RELEASED FOR EXECUTION',
+    'APPROVED FOR EXECUTION': 'RELEASED FOR EXECUTION',
+
+    'JOBCARD FINALIZED': 'JOBCARD FINALIZED',
+    'JOB CARD FINALIZED': 'JOBCARD FINALIZED',
+    'FINALIZED': 'JOBCARD FINALIZED',
+    'COMPLETED': 'JOBCARD FINALIZED',
+    'FINISHED': 'JOBCARD FINALIZED',
+    'DONE': 'JOBCARD FINALIZED',
+
+    'CANCELED': 'CANCELED',
+    'CANCELLED': 'CANCELED',
+  };
+
+  return map[s] || 'NOT CHECKED';
+}
 
 export default function JobcardDetailScreen() {
   const { jobcard } = useLocalSearchParams();
   const router = useRouter();
-  const jobcardData = jobcard ? JSON.parse(jobcard as string) : {};
-  const jobcardId = jobcardData.job_card_number ?? jobcardData.id ?? jobcardData.pk ?? '';
 
+  const jobcardData = useMemo(() => {
+    try {
+      return jobcard ? JSON.parse(jobcard as string) : {};
+    } catch {
+      return {};
+    }
+  }, [jobcard]);
+
+  const jobcardId = jobcardData.job_card_number ?? jobcardData.id ?? jobcardData.pk ?? '';
   const [showOtherDetails, setShowOtherDetails] = useState(false);
-  const [statusLocal, setStatusLocal] = useState<string>(jobcardData.jobcard_status || 'UNKNOWN');
+
+  const [statusLocal, setStatusLocal] = useState<string>(jobcardData.jobcard_status || 'NOT CHECKED');
   const [syncing, setSyncing] = useState(false);
   const [posting, setPosting] = useState(false);
   const [localPdfCount, setLocalPdfCount] = useState<number>(0);
 
-  // Extras (no new deps)
   const [hasPdf, setHasPdf] = useState<boolean>(false);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [pendingCount, setPendingCount] = useState<number>(0);
 
-  // Sections
+  const statusKey = useMemo(() => normalizeStatus(statusLocal), [statusLocal]);
+
   const entries = useMemo(() => Object.entries(jobcardData), [jobcardData]);
   const generalFields = new Set(['job_card_number', 'discipline_code', 'jobcard_status', 'description']);
   const dateFields = new Set(['start', 'finish', 'start_date', 'end_date', 'created_at', 'updated_at']);
@@ -60,17 +128,23 @@ export default function JobcardDetailScreen() {
   const filteredEntries = entries.filter(([k]) => !hiddenFields.has(k));
   const sections = [
     { title: 'General Information', fields: filteredEntries.filter(([k]) => generalFields.has(k)), collapsible: false },
-    { title: 'Dates & Deadlines',   fields: filteredEntries.filter(([k]) => dateFields.has(k)),   collapsible: false },
-    { title: 'Other Details',       fields: filteredEntries.filter(([k]) => !generalFields.has(k) && !dateFields.has(k)), collapsible: true },
+    { title: 'Dates & Deadlines', fields: filteredEntries.filter(([k]) => dateFields.has(k)), collapsible: false },
+    { title: 'Other Details', fields: filteredEntries.filter(([k]) => !generalFields.has(k) && !dateFields.has(k)), collapsible: true },
   ];
 
-  // Helpers
   const formatLabel = (key: string) => key.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+
   const prettyStatus = (raw?: string) => {
-    const s = (raw || '').toUpperCase();
-    if (s === 'PLANNING JOBCARD CHECKED') return 'Planned Jobcards';
+    const s = normalizeStatus(raw);
+    if (s === 'NOT CHECKED') return 'Not Checked';
     if (s === 'PRELIMINARY JOBCARD CHECKED') return 'Preliminary';
-    if (s === 'COMPLETED') return 'Completed';
+    if (s === 'DED JOBCARD CHECKED') return 'DED Checked';
+    if (s === 'AFC JOBCARD CHECKED') return 'AFC Checked';
+    if (s === 'PLANNING JOBCARD CHECKED') return 'Planning Checked';
+    if (s === 'OFFSHORE FIELD JOBCARD CHECKED') return 'Offshore Checked';
+    if (s === 'RELEASED FOR EXECUTION') return 'Released for Execution';
+    if (s === 'JOBCARD FINALIZED') return 'Jobcard Finalized';
+    if (s === 'CANCELED') return 'Canceled';
     return raw || 'Unknown';
   };
 
@@ -115,6 +189,23 @@ export default function JobcardDetailScreen() {
     }
   };
 
+  const updateJobcardsCacheStatus = async (newStatus: string) => {
+    try {
+      const list = await readJobcardsCache();
+      if (!Array.isArray(list) || !list.length) return;
+
+      const idx = list.findIndex((it: any) =>
+        it?.job_card_number === jobcardId || String(it?.id) === String(jobcardId) || String(it?.pk) === String(jobcardId)
+      );
+      if (idx >= 0) {
+        list[idx].jobcard_status = newStatus;
+        await writeJobcardsCache(list); // recalcula stats também (fsCache)
+      }
+    } catch {
+      // silencioso: não quebra fluxo
+    }
+  };
+
   useEffect(() => {
     (async () => {
       await syncPending().catch(() => {});
@@ -139,64 +230,32 @@ export default function JobcardDetailScreen() {
     }
   };
 
-  const markCompleted = async () => {
-    if (!jobcardId) { Alert.alert('Jobcard', 'Invalid Jobcard ID.'); return; }
-    if (statusLocal === 'COMPLETED' || posting) return;
-
-    setPosting(true);
-    setStatusLocal('COMPLETED');
-    jobcardData.jobcard_status = 'COMPLETED';
-
-    try {
-      const raw = await AsyncStorage.getItem('jobcards');
-      if (raw) {
-        const list = JSON.parse(raw);
-        const idx = list.findIndex((it: any) => it.job_card_number === jobcardId || it.id === jobcardId || it.pk === jobcardId);
-        if (idx >= 0) { list[idx].jobcard_status = 'COMPLETED'; await AsyncStorage.setItem('jobcards', JSON.stringify(list)); }
-      }
-    } catch {}
-
-    try {
-      const ok = await postJobcardAdvance(jobcardId, { status: 'COMPLETED' });
-      if (ok) {
-        DeviceEventEmitter.emit('jobcardUpdated', { id: jobcardId, status: 'COMPLETED' });
-        Alert.alert('Jobcard', 'Marked as completed.');
-      } else {
-        await enqueueAction({ type: 'advance', jobcardId, payload: { status: 'COMPLETED' }, ts: Date.now() });
-        setPendingCount(p => p + 1);
-        Alert.alert('Offline', 'No connection. The action was saved and will sync automatically.');
-      }
-    } finally {
-      setPosting(false);
-    }
-  };
-
-  const isOffshoreChecked = statusLocal?.toUpperCase() === 'OFFSHORE FIELD JOBCARD CHECKED';
+  // Offshore checked (não permitir se já passou desse passo)
+  const offshoreDone =
+    statusKey === 'OFFSHORE FIELD JOBCARD CHECKED' ||
+    statusKey === 'RELEASED FOR EXECUTION' ||
+    statusKey === 'JOBCARD FINALIZED';
 
   const markOffshoreChecked = async () => {
     if (!jobcardId) { Alert.alert('Jobcard', 'Invalid Jobcard ID.'); return; }
-    if (isOffshoreChecked || posting) return;
+    if (offshoreDone || posting) return;
+
+    const newStatus = 'OFFSHORE FIELD JOBCARD CHECKED';
 
     setPosting(true);
-    setStatusLocal('OFFSHORE FIELD JOBCARD CHECKED');
-    jobcardData.jobcard_status = 'OFFSHORE FIELD JOBCARD CHECKED';
+    setStatusLocal(newStatus);
+    jobcardData.jobcard_status = newStatus;
+
+    // ✅ atualiza cache grande (FileSystem) – sem AsyncStorage gigante
+    await updateJobcardsCacheStatus(newStatus);
 
     try {
-      const raw = await AsyncStorage.getItem('jobcards');
-      if (raw) {
-        const list = JSON.parse(raw);
-        const idx = list.findIndex((it: any) => it.job_card_number === jobcardId || it.id === jobcardId || it.pk === jobcardId);
-        if (idx >= 0) { list[idx].jobcard_status = 'OFFSHORE FIELD JOBCARD CHECKED'; await AsyncStorage.setItem('jobcards', JSON.stringify(list)); }
-      }
-    } catch {}
-
-    try {
-      const ok = await postJobcardAdvance(jobcardId, { status: 'OFFSHORE FIELD JOBCARD CHECKED' });
+      const ok = await postJobcardAdvance(jobcardId, { status: newStatus });
       if (ok) {
-        DeviceEventEmitter.emit('jobcardUpdated', { id: jobcardId, status: 'OFFSHORE FIELD JOBCARD CHECKED' });
+        DeviceEventEmitter.emit('jobcardUpdated', { id: jobcardId, status: newStatus });
         Alert.alert('Jobcard', 'Marked as Offshore Checked.');
       } else {
-        await enqueueAction({ type: 'advance', jobcardId, payload: { status: 'OFFSHORE FIELD JOBCARD CHECKED' }, ts: Date.now() });
+        await enqueueAction({ type: 'advance', jobcardId, payload: { status: newStatus }, ts: Date.now() });
         setPendingCount(p => p + 1);
         Alert.alert('Offline', 'No connection. The action was saved and will sync automatically.');
       }
@@ -207,17 +266,35 @@ export default function JobcardDetailScreen() {
 
   // Dates & progress
   const toDate = (v: any) => (v ? new Date(v) : null);
-  const startAt  = toDate(jobcardData.start || jobcardData.start_date);
+  const startAt = toDate(jobcardData.start || jobcardData.start_date);
   const finishAt = toDate(jobcardData.finish || jobcardData.end_date);
   const today = new Date();
   const totalMs = startAt && finishAt ? Math.max(0, finishAt.getTime() - startAt.getTime()) : 0;
-  const doneMs  = startAt && finishAt ? Math.min(totalMs, Math.max(0, today.getTime() - startAt.getTime())) : 0;
+  const doneMs = startAt && finishAt ? Math.min(totalMs, Math.max(0, today.getTime() - startAt.getTime())) : 0;
   const pct = totalMs ? Math.round((doneMs / totalMs) * 100) : 0;
 
-  const isCompleted = statusLocal?.toUpperCase() === 'COMPLETED';
-  const isPrelim    = statusLocal?.toUpperCase() === 'PRELIMINARY JOBCARD CHECKED';
-  const isPlanning  = statusLocal?.toUpperCase() === 'PLANNING JOBCARD CHECKED';
-  const stepIndex = isCompleted ? 2 : isPlanning ? 1 : isPrelim ? 0 : -1;
+  const isFinalized = statusKey === 'JOBCARD FINALIZED';
+  const isReleased = statusKey === 'RELEASED FOR EXECUTION';
+  const isPrelim = statusKey === 'PRELIMINARY JOBCARD CHECKED';
+  const isPlanning = statusKey === 'PLANNING JOBCARD CHECKED';
+  const isDed = statusKey === 'DED JOBCARD CHECKED';
+  const isAfc = statusKey === 'AFC JOBCARD CHECKED';
+
+  // Stepper (agora com DED/AFC)
+  const steps = [
+    { key: 'PRELIMINARY JOBCARD CHECKED' as const, label: 'Prelim' },
+    { key: 'DED JOBCARD CHECKED' as const, label: 'DED' },
+    { key: 'AFC JOBCARD CHECKED' as const, label: 'AFC' },
+    { key: 'PLANNING JOBCARD CHECKED' as const, label: 'Planning' },
+    { key: 'OFFSHORE FIELD JOBCARD CHECKED' as const, label: 'Offshore' },
+  ];
+
+  const currentStepIdx = useMemo(() => {
+    const idx = steps.findIndex(s => s.key === statusKey);
+    if (idx >= 0) return idx;
+    if (statusKey === 'RELEASED FOR EXECUTION' || statusKey === 'JOBCARD FINALIZED') return steps.length; // tudo concluído
+    return -1;
+  }, [statusKey]);
 
   // Pull-to-refresh
   const onRefresh = async () => {
@@ -253,7 +330,6 @@ export default function JobcardDetailScreen() {
           )}
           <Text style={styles.headerPillText}>{syncing ? 'Downloading…' : 'Download PDFs'}</Text>
 
-          {/* Pending queue badge */}
           {pendingCount > 0 && (
             <View style={styles.badgeDot}>
               <Text style={styles.badgeDotTxt}>{Math.min(pendingCount, 99)}</Text>
@@ -285,16 +361,16 @@ export default function JobcardDetailScreen() {
               <View
                 style={[
                   styles.badge,
-                  isCompleted ? styles.badgeBlack
+                  isFinalized || isReleased ? styles.badgeBlack
                     : isPrelim ? styles.badgeYellow
-                    : isPlanning ? styles.badgeLight
+                    : isPlanning || isDed || isAfc ? styles.badgeLight
                     : styles.badgeOutline,
                 ]}
               >
                 <Text
                   style={[
                     styles.badgeText,
-                    isCompleted ? { color: theme.blackText } : isPrelim ? { color: theme.text } : { color: theme.text },
+                    isFinalized || isReleased ? { color: theme.blackText } : { color: theme.text },
                   ]}
                   numberOfLines={1}
                 >
@@ -309,7 +385,6 @@ export default function JobcardDetailScreen() {
                 </View>
               ) : null}
 
-              {/* PDF presence chip */}
               <View style={[styles.infoChip, hasPdf ? styles.infoChipBlack : {}]}>
                 <Ionicons
                   name={hasPdf ? 'document-attach-outline' : 'cloud-offline-outline'}
@@ -322,15 +397,12 @@ export default function JobcardDetailScreen() {
               </View>
             </View>
 
-            {/* Status Stepper */}
+            {/* Stepper (com DED/AFC) */}
             <View style={styles.stepperRow}>
-              {[
-                { key: 'PRELIMINARY JOBCARD CHECKED', label: 'Preliminary' },
-                { key: 'PLANNING JOBCARD CHECKED',    label: 'Planned Jobcards' },
-                { key: 'OFFSHORE FIELD JOBCARD CHECKED', label: 'Offshore Checked' }, // Novo passo
-              ].map((s, idx, arr) => {
-                const active = statusLocal?.toUpperCase() === s.key;
-                const done = arr.findIndex(step => statusLocal?.toUpperCase() === step.key) > idx;
+              {steps.map((s, idx) => {
+                const active = currentStepIdx === idx;
+                const done = currentStepIdx > idx;
+
                 const circleStyle =
                   active && s.key === 'PRELIMINARY JOBCARD CHECKED'
                     ? styles.stepCircleYellow
@@ -342,8 +414,8 @@ export default function JobcardDetailScreen() {
                     <Text style={[styles.stepLabel, (active || done) ? styles.stepLabelActive : null]} numberOfLines={1}>
                       {s.label}
                     </Text>
-                    {idx < arr.length - 1 && (
-                      <View style={[styles.stepConnector, (done) ? styles.stepConnectorActive : null]} />
+                    {idx < steps.length - 1 && (
+                      <View style={[styles.stepConnector, done ? styles.stepConnectorActive : null]} />
                     )}
                   </View>
                 );
@@ -409,7 +481,6 @@ export default function JobcardDetailScreen() {
           );
         })}
 
-        {/* Spacer for sticky bar */}
         <View style={{ height: 90 }} />
       </ScrollView>
 
@@ -423,12 +494,12 @@ export default function JobcardDetailScreen() {
         <Pressable
           onPress={markOffshoreChecked}
           android_ripple={{ color: theme.rippleDark }}
-          disabled={isOffshoreChecked || posting}
-          style={[styles.stickyYellow, (isOffshoreChecked || posting) && { opacity: 0.6 }]}
+          disabled={offshoreDone || posting}
+          style={[styles.stickyYellow, (offshoreDone || posting) && { opacity: 0.6 }]}
         >
-          <Ionicons name={isOffshoreChecked ? 'checkmark-circle' : 'checkmark-circle-outline'} size={16} color={theme.text} />
+          <Ionicons name={offshoreDone ? 'checkmark-circle' : 'checkmark-circle-outline'} size={16} color={theme.text} />
           <Text style={styles.stickyYellowText}>
-            {isOffshoreChecked ? 'Offshore Checked' : 'Mark as Offshore Checked'}
+            {offshoreDone ? 'Offshore Checked' : 'Mark as Offshore Checked'}
           </Text>
         </Pressable>
       </View>
@@ -439,7 +510,6 @@ export default function JobcardDetailScreen() {
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: theme.bg },
 
-  // Header
   header: {
     flexDirection: 'row', alignItems: 'center',
     backgroundColor: theme.surface,
@@ -472,7 +542,6 @@ const styles = StyleSheet.create({
 
   container: { padding: 16 },
 
-  // Title card
   titleCard: {
     backgroundColor: theme.surface,
     borderRadius: 18,
@@ -491,11 +560,11 @@ const styles = StyleSheet.create({
 
   badgeRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 10, flexWrap: 'wrap' },
   badge: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999, alignSelf: 'flex-start', borderWidth: 1 },
-  badgeBlack:  { backgroundColor: theme.black,        borderColor: theme.black },
+  badgeBlack: { backgroundColor: theme.black, borderColor: theme.black },
   badgeYellow: { backgroundColor: theme.accentYellow, borderColor: theme.accentYellow },
-  badgeLight:  { backgroundColor: theme.pillLight,    borderColor: theme.border },
-  badgeOutline:{ backgroundColor: theme.surface,      borderColor: theme.border },
-  badgeText:   { fontWeight: '900', fontSize: 12, letterSpacing: 0.2 },
+  badgeLight: { backgroundColor: theme.pillLight, borderColor: theme.border },
+  badgeOutline: { backgroundColor: theme.surface, borderColor: theme.border },
+  badgeText: { fontWeight: '900', fontSize: 12, letterSpacing: 0.2 },
 
   infoChip: {
     flexDirection: 'row', alignItems: 'center', gap: 6,
@@ -505,7 +574,6 @@ const styles = StyleSheet.create({
   infoChipBlack: { backgroundColor: theme.black, borderColor: theme.black },
   infoChipText: { fontSize: 12, fontWeight: '900', color: theme.text, letterSpacing: 0.2 },
 
-  // Stepper
   stepperRow: { flexDirection: 'row', alignItems: 'center', marginTop: 14 },
   stepItem: { flexDirection: 'row', alignItems: 'center', flex: 1 },
   stepCircle: { width: 12, height: 12, borderRadius: 6, borderWidth: 1, borderColor: theme.border },
@@ -517,7 +585,6 @@ const styles = StyleSheet.create({
   stepConnector: { height: 2, backgroundColor: theme.border, flex: 1, marginLeft: 8, marginRight: 8, borderRadius: 2 },
   stepConnectorActive: { backgroundColor: theme.black },
 
-  // Progress
   progressWrap: { marginTop: 14 },
   progressBar: {
     height: 10, borderRadius: 999,
@@ -529,7 +596,6 @@ const styles = StyleSheet.create({
   progressText: { fontSize: 12, fontWeight: '900', color: theme.sub },
   progressPct: { fontSize: 12, fontWeight: '900', color: theme.text },
 
-  // Sections
   section: { backgroundColor: theme.surface, borderRadius: 16, padding: 14, marginTop: 10, borderWidth: 1, borderColor: theme.border },
   sectionHeader: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
@@ -551,7 +617,6 @@ const styles = StyleSheet.create({
   valueText: { fontSize: 14, color: theme.text, letterSpacing: 0.2 },
   emptyValueText: { color: '#9aa0a6', fontStyle: 'italic', fontWeight: '700' },
 
-  // Sticky bottom actions
   stickyBar: {
     position: 'absolute', left: 10, right: 10, bottom: 55,
     backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.border,

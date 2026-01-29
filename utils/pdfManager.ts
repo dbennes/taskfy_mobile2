@@ -21,7 +21,7 @@ async function getFileSize(path: string): Promise<number> {
   return info.exists && 'size' in info ? (info.size ?? 0) : 0;
 }
 
-export async function syncJobcardPDFs() {
+export async function syncJobcardPDFs(jobcards?: any[]) {
   try {
     const token = await getValidAccessToken();
     if (!token) {
@@ -29,21 +29,31 @@ export async function syncJobcardPDFs() {
       return;
     }
 
-    const res = await fetch(LIST_URL, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    let pdfs: any[] = [];
 
-    if (!res.ok) {
-      const errorText = await res.text().catch(() => '');
-      console.error('Erro na API:', res.status, errorText);
-      Alert.alert('Error', `Failed to list PDFs: ${res.status}`);
-      return;
-    }
+    if (Array.isArray(jobcards) && jobcards.length > 0) {
+      // Se recebeu jobcards, monta a lista de PDFs só desses jobcards
+      pdfs = jobcards
+        .map(jc => ({
+          name: jc.pdf_name || jc.job_card_number || 'arquivo',
+          url: jc.pdf_url || jc.pdf || jc.url,
+        }))
+        .filter(pdf => !!pdf.url);
+    } else {
+      // Se não recebeu, busca todos da API (comportamento antigo)
+      const res = await fetch(LIST_URL, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
 
-    const { pdfs } = await res.json();
-    if (!Array.isArray(pdfs)) {
-      Alert.alert('Error', 'Invalid response from PDF API.');
-      return;
+      if (!res.ok) {
+        const errorText = await res.text().catch(() => '');
+        console.error('Erro na API:', res.status, errorText);
+        Alert.alert('Error', `Failed to list PDFs: ${res.status}`);
+        return;
+      }
+
+      const data = await res.json();
+      pdfs = Array.isArray(data.pdfs) ? data.pdfs : [];
     }
 
     for (const pdf of pdfs) {
@@ -74,8 +84,6 @@ export async function syncJobcardPDFs() {
 
       console.log(`Download concluído para ${localPath}`);
     }
-
-    //Alert.alert('Sync', 'PDFs downloaded and updated for offline use.');
   } catch (err: any) {
     console.error('Erro na sincronização:', err);
     Alert.alert('Error', `Failed to synchronize PDFs: ${err?.message || 'Unknown error'}`);

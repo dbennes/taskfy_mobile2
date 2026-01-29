@@ -8,26 +8,170 @@ import {
   Pressable,
   StyleSheet,
   useWindowDimensions,
+  ActivityIndicator,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { fetchJobcards } from '../services/api';
+import { fetchJobcards, getValidAccessToken } from '../services/api';
+
+// ✅ cache leve (stats) + lista grande em arquivo
+import { readJobcardsStats, writeJobcardsCache, JobcardsStats } from '../utils/fsCache';
 
 type Variant = 'light' | 'inverted';
+
+type RawStatus =
+  | 'NOT CHECKED'
+  | 'PRELIMINARY JOBCARD CHECKED'
+  | 'DED JOBCARD CHECKED'
+  | 'AFC JOBCARD CHECKED'
+  | 'PLANNING JOBCARD CHECKED'
+  | 'OFFSHORE FIELD JOBCARD CHECKED'
+  | 'RELEASED FOR EXECUTION'
+  | 'JOBCARD FINALIZED'
+  | 'CANCELED';
+
+function normalizeStatus(input?: string): RawStatus {
+  const s = (input || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/[.]+$/g, '')
+    .toUpperCase();
+
+  const map: Record<string, RawStatus> = {
+    '': 'NOT CHECKED',
+    'NO CHECKED': 'NOT CHECKED',
+    'NOT CHECKED': 'NOT CHECKED',
+    'OPEN': 'NOT CHECKED',
+
+    'PRELIMINARY JOBCARD CHECKED': 'PRELIMINARY JOBCARD CHECKED',
+    'PRELIMINARY CHECKED': 'PRELIMINARY JOBCARD CHECKED',
+
+    'DED JOBCARD CHECKED': 'DED JOBCARD CHECKED',
+    'DED CHECKED': 'DED JOBCARD CHECKED',
+
+    'AFC JOBCARD CHECKED': 'AFC JOBCARD CHECKED',
+    'AFC CHECKED': 'AFC JOBCARD CHECKED',
+
+    'PLANNING JOBCARD CHECKED': 'PLANNING JOBCARD CHECKED',
+    'PLANNING CHECKED': 'PLANNING JOBCARD CHECKED',
+
+    'OFFSHORE FIELD JOBCARD CHECKED': 'OFFSHORE FIELD JOBCARD CHECKED',
+    'OFFSHORE CHECKED': 'OFFSHORE FIELD JOBCARD CHECKED',
+
+    'RELEASED FOR EXECUTION': 'RELEASED FOR EXECUTION',
+    'RELEASED FOR EXECUTE': 'RELEASED FOR EXECUTION',
+    'APPROVED TO EXECUTE': 'RELEASED FOR EXECUTION',
+    'APPROVED FOR EXECUTION': 'RELEASED FOR EXECUTION',
+
+    'JOBCARD FINALIZED': 'JOBCARD FINALIZED',
+    'JOB CARD FINALIZED': 'JOBCARD FINALIZED',
+    'FINALIZED': 'JOBCARD FINALIZED',
+    'COMPLETED': 'JOBCARD FINALIZED',
+    'FINISHED': 'JOBCARD FINALIZED',
+    'DONE': 'JOBCARD FINALIZED',
+
+    'CANCELED': 'CANCELED',
+    'CANCELLED': 'CANCELED',
+  };
+
+  return map[s] || 'NOT CHECKED';
+}
+
+// Paginação DRF: {count,next,results}
+async function fetchAllJobcardsSmart(): Promise<any[]> {
+  const first = (await fetchJobcards()) as any;
+
+  if (Array.isArray(first)) return first;
+
+  let all: any[] = Array.isArray(first?.results) ? [...first.results] : [];
+  let next: string | null = first?.next || null;
+
+  const access = await getValidAccessToken();
+  const headers = access ? { Authorization: `Bearer ${access}` } : {};
+
+  while (next) {
+    try {
+      const res = await fetch(next, { headers });
+      if (!res.ok) break;
+      const page = await res.json().catch(() => null);
+      if (Array.isArray(page?.results)) all.push(...page.results);
+      next = page?.next || null;
+    } catch {
+      break;
+    }
+  }
+
+  const table = (console as any).table;
+  if (typeof table === 'function') {
+    console.log('[JC] count:', first?.count, 'acc:', all.length);
+  } else {
+    console.log('[JC] total:', all.length);
+  }
+
+  return all;
+}
+
+function computeStatsFromList(list: any[]): JobcardsStats {
+  let open = 0,
+    preliminary = 0,
+    ded = 0,
+    afc = 0,
+    planning = 0,
+    offshore = 0,
+    released = 0,
+    finalized = 0,
+    canceled = 0;
+
+  for (const jc of list || []) {
+    const st = normalizeStatus(jc?.jobcard_status);
+    if (st === 'NOT CHECKED') open++;
+    else if (st === 'PRELIMINARY JOBCARD CHECKED') preliminary++;
+    else if (st === 'DED JOBCARD CHECKED') ded++;
+    else if (st === 'AFC JOBCARD CHECKED') afc++;
+    else if (st === 'PLANNING JOBCARD CHECKED') planning++;
+    else if (st === 'OFFSHORE FIELD JOBCARD CHECKED') offshore++;
+    else if (st === 'RELEASED FOR EXECUTION') released++;
+    else if (st === 'JOBCARD FINALIZED') finalized++;
+    else if (st === 'CANCELED') canceled++;
+  }
+
+  return {
+    total: (list || []).length, // total geral (inclui canceladas)
+    open,
+    preliminary,
+    ded,
+    afc,
+    planning,
+    offshore,
+    released,
+    finalized,
+    canceled,
+    updatedAt: Date.now(),
+  };
+}
 
 export default function HomeScreen() {
   const router = useRouter();
   const { height } = useWindowDimensions();
-  const [jobcards, setJobcards] = useState<any[]>([]);
 
-  useEffect(() => {
-    (async () => {
-      const data = await fetchJobcards();
-      setJobcards(data);
-    })();
-  }, []);
+  const [statsSnap, setStatsSnap] = useState<JobcardsStats>({
+    total: 0,
+    open: 0,
+    preliminary: 0,
+    ded: 0,
+    afc: 0,
+    planning: 0,
+    offshore: 0,
+    released: 0,
+    finalized: 0,
+    canceled: 0,
+    updatedAt: 0,
+  });
 
-  // 80% light, black accents
+  // ✅ controla loading/sync (para mostrar animação)
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [bootLoading, setBootLoading] = useState(true);
+
   const theme = {
     bg: '#F7F8FA',
     surface: '#FFFFFF',
@@ -35,49 +179,130 @@ export default function HomeScreen() {
     border: '#E5E7EB',
     text: '#0E1111',
     sub: '#475569',
-    black: '#000000',               // primary accent (black)
+    black: '#000000',
     blackText: '#FFFFFF',
     pillLight: '#EEF1F6',
     rippleDark: 'rgba(0,0,0,0.08)',
     rippleLight: 'rgba(255,255,255,0.12)',
-    accentYellow: '#ff9901e5',        // added yellow accent
+    accentYellow: '#ff9901e5',
   };
 
-  type AllowedRoutes = '/jobcards' | '/home' | '/warehouse'  | '/offshore_field' | '/report_constraints' | '/jobcard_appropriation';
+  type AllowedRoutes =
+    | '/jobcards'
+    | '/home'
+    | '/warehouse'
+    | '/offshore_field'
+    | '/report_constraints'
+    | '/jobcard_appropriation';
 
   const modules: Array<{
-    key: string; title: string; subtitle: string; icon: keyof typeof Ionicons.glyphMap;
-    route: AllowedRoutes; variant: Variant;
+    key: string;
+    title: string;
+    subtitle: string;
+    icon: keyof typeof Ionicons.glyphMap;
+    route: AllowedRoutes;
+    variant: Variant;
   }> = [
     { key: 'offshore', title: 'Offshore Field Check', subtitle: 'Field jobcard validation', icon: 'checkmark-done-outline', route: '/offshore_field', variant: 'light' },
     { key: 'jobcards', title: 'Jobcards Progress', subtitle: 'Advance and track tasks', icon: 'document-text-outline', route: '/jobcards', variant: 'inverted' },
-    { key: 'hh',       title: 'HH Appropriation',  subtitle: 'Register working hours',  icon: 'time-outline',          route: '/jobcard_appropriation',     variant: 'light'    },
-    { key: 'warehouse',title: 'Warehouse',         subtitle: 'Check inventory status',  icon: 'cube-outline',          route: '/warehouse',variant: 'light'    },
+    { key: 'hh', title: 'HH Appropriation', subtitle: 'Register working hours', icon: 'time-outline', route: '/jobcard_appropriation', variant: 'light' },
+    { key: 'warehouse', title: 'Warehouse', subtitle: 'Check inventory status', icon: 'cube-outline', route: '/warehouse', variant: 'light' },
     { key: 'constraints', title: 'Report Constraints', subtitle: 'Register impediments', icon: 'warning-outline', route: '/report_constraints', variant: 'light' },
   ];
 
-  // Calcule os totais reais conforme os status
-  const openCount      = jobcards.filter(jc => jc.jobcard_status === 'NOT CHECKED').length;
-  const pendingCount   = jobcards.filter(jc => jc.jobcard_status === 'PRELIMINARY JOBCARD CHECKED').length;
-  const planningCount  = jobcards.filter(jc => jc.jobcard_status === 'PLANNING JOBCARD CHECKED').length;
-  const offshoreCount  = jobcards.filter(jc => jc.jobcard_status === 'OFFSHORE FIELD JOBCARD CHECKED').length;
-  const approvedCount  = jobcards.filter(jc => jc.jobcard_status === 'APPROVED TO EXECUTE').length;
-  const finalizedCount = jobcards.filter(jc => jc.jobcard_status === 'JOBCARD FINALIZED').length;
+  useEffect(() => {
+    let alive = true;
 
-  // Stats com dados reais
-  const stats = [
-    { key: 'open',      label: 'Not Checked',         value: String(openCount),      icon: 'briefcase-outline' as const },
-    { key: 'pending',   label: 'Preliminary Checked', value: String(pendingCount),   icon: 'git-pull-request-outline' as const },
-    { key: 'planning',  label: 'Planning Checked',    value: String(planningCount),  icon: 'calendar-outline' as const },
-    { key: 'offshore',  label: 'Offshore Checked',    value: String(offshoreCount),  icon: 'checkmark-done-outline' as const },
-    { key: 'approved',  label: 'To Execute',          value: String(approvedCount),  icon: 'play-outline' as const },
-    { key: 'finalized', label: 'Finalized',           value: String(finalizedCount), icon: 'checkmark-circle-outline' as const },
-  ];
+    (async () => {
+      // 1) stats do cache (instantâneo)
+      const cachedStats = await readJobcardsStats();
+      if (alive) {
+        setStatsSnap(cachedStats);
+        setBootLoading(false);
+      }
+
+      // 2) tenta online em background (mostra syncing)
+      setIsSyncing(true);
+      try {
+        const all = await fetchAllJobcardsSmart();
+        if (!alive) return;
+
+        await writeJobcardsCache(all);
+        setStatsSnap(computeStatsFromList(all));
+      } catch {
+        // mantém cache
+      } finally {
+        if (alive) setIsSyncing(false);
+      }
+    })();
+
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const handleUpdate = async () => {
+    if (isSyncing) return;
+    setIsSyncing(true);
+    try {
+      const all = await fetchAllJobcardsSmart();
+      await writeJobcardsCache(all);
+      setStatsSnap(computeStatsFromList(all));
+    } catch (error) {
+      console.log('Erro ao atualizar jobcards:', error);
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  // ✅ Total ATIVO = total geral - canceladas
+  const counts = useMemo(() => {
+    const totalAll = statsSnap.total;
+    const canceled = statsSnap.canceled;
+    const totalActive = Math.max(0, totalAll - canceled);
+
+    return {
+      totalAll,
+      totalActive, // ✅ usado nos cards (SEM canceladas)
+      canceled,    // ✅ só no chip “Jobcards Canceled”
+
+      open: statsSnap.open,
+      preliminary: statsSnap.preliminary,
+      ded: statsSnap.ded,
+      afc: statsSnap.afc,
+      released: statsSnap.released,
+      finalized: statsSnap.finalized,
+    };
+  }, [statsSnap]);
+
+  // ✅ valor amigável quando está carregando (mantém " / " para seu split)
+  const valueStr = (v: number) => {
+    if (counts.totalActive > 0) return `${v} / ${counts.totalActive}`;
+    if (bootLoading || isSyncing) return `... / ...`;
+    return `0 / 0`;
+  };
 
   const actions = [
-    { key: 'new',     label: 'New Jobcard', icon: 'add-outline' as const,      kind: 'black' as const, onPress: () => router.push('/home') },
-    { key: 'reports', label: 'Reports',     icon: 'bar-chart-outline' as const, kind: 'light' as const, onPress: () => router.push('/home') },
-    { key: 'sync',    label: 'Sync',        icon: 'sync-outline' as const,      kind: 'light' as const, onPress: () => router.push('/home') },
+    { key: 'new', label: 'New Jobcard', icon: 'add-outline' as const, kind: 'black' as const, onPress: () => router.push('/home') },
+    { key: 'reports', label: 'Reports', icon: 'bar-chart-outline' as const, kind: 'light' as const, onPress: () => router.push('/home') },
+    {
+      key: 'sync',
+      label: isSyncing ? 'Updating...' : 'Update',
+      icon: isSyncing ? ('sync-outline' as const) : ('refresh-outline' as const),
+      kind: 'light' as const,
+      onPress: () => handleUpdate(),
+    },
+  ];
+
+  // ✅ 6 CARDS com os NOVOS STATUS (denominador = totalActive)
+  const stats = [
+    { key: 'open', label: 'Not Checked', value: valueStr(counts.open), icon: 'briefcase-outline' as const },
+    { key: 'preliminary', label: 'Preliminary Checked', value: valueStr(counts.preliminary), icon: 'git-pull-request-outline' as const },
+    { key: 'ded', label: 'DED Checked', value: valueStr(counts.ded), icon: 'construct-outline' as const },
+
+    { key: 'afc', label: 'AFC Checked', value: valueStr(counts.afc), icon: 'shield-checkmark-outline' as const },
+    { key: 'released', label: 'Released for Execution', value: valueStr(counts.released), icon: 'play-outline' as const },
+    { key: 'finalized', label: 'Jobcard Finalized', value: valueStr(counts.finalized), icon: 'checkmark-circle-outline' as const },
   ];
 
   const statsRow1 = stats.slice(0, 3);
@@ -86,7 +311,6 @@ export default function HomeScreen() {
   const header = useMemo(() => {
     return (
       <View style={{ paddingHorizontal: 18, paddingTop: 8 }}>
-        {/* Top bar */}
         <View style={styles.topBar}>
           <Text style={[styles.header, { color: theme.text }]}>Welcome</Text>
           <Pressable
@@ -99,64 +323,111 @@ export default function HomeScreen() {
             <Ionicons name="person-outline" size={18} color={theme.text} />
           </Pressable>
         </View>
+
         <Text style={[styles.subHeader, { color: theme.sub }]}>Choose a module to start</Text>
 
-        {/* Action pills */}
         <View style={styles.chipsRow}>
           {actions.map(a => {
             const isBlack = a.kind === 'black';
+            const disabled = a.key === 'sync' && isSyncing;
+
             return (
               <Pressable
                 key={a.key}
-                onPress={a.onPress}
+                onPress={disabled ? undefined : a.onPress}
                 android_ripple={{ color: isBlack ? theme.rippleLight : theme.rippleDark }}
                 style={({ pressed }) => [
                   styles.chip,
                   isBlack
                     ? { backgroundColor: theme.black }
                     : { backgroundColor: theme.pillLight, borderColor: theme.border, borderWidth: 1 },
+                  { opacity: disabled ? 0.75 : 1 },
                   { transform: [{ scale: pressed ? 0.98 : 1 }] },
                 ]}
               >
-                <Ionicons name={a.icon} size={14} color={isBlack ? theme.blackText : theme.text} />
+                {a.key === 'sync' && isSyncing ? (
+                  <ActivityIndicator size="small" color={theme.text} />
+                ) : (
+                  <Ionicons name={a.icon} size={14} color={isBlack ? theme.blackText : theme.text} />
+                )}
                 <Text style={[styles.chipText, { color: isBlack ? theme.blackText : theme.text }]}>{a.label}</Text>
               </Pressable>
             );
           })}
+
+          {isSyncing && (
+            <View
+              style={[
+                styles.chip,
+                { backgroundColor: theme.pillLight, borderColor: theme.border, borderWidth: 1 },
+              ]}
+            >
+              <ActivityIndicator size="small" color={theme.text} />
+              <Text style={[styles.chipText, { color: theme.text }]}>Syncing data</Text>
+            </View>
+          )}
+
+          {/* ✅ Canceladas aparecem SOMENTE aqui */}
+          <View style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            backgroundColor: theme.black,
+            borderRadius: 999,
+            paddingHorizontal: 14,
+            paddingVertical: 8,
+            marginLeft: 4,
+          }}>
+            <Ionicons name="close-circle-outline" size={14} color={theme.blackText} />
+            <Text style={[styles.chipText, { color: theme.blackText, marginLeft: 6 }]}>
+              Jobcards Canceled
+            </Text>
+            <View style={{
+              marginLeft: 8,
+              backgroundColor: theme.surface,
+              borderRadius: 999,
+              paddingHorizontal: 7,
+              paddingVertical: 2,
+              minWidth: 28,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}>
+              <Text style={{ color: theme.black, fontWeight: 'bold', fontSize: 12 }}>
+                {counts.canceled}
+              </Text>
+            </View>
+          </View>
         </View>
 
-        {/* Stats em duas linhas */}
         <View style={styles.statsGrid}>
           <View style={styles.statsRow}>
             {statsRow1.map(s => (
-              <View
-                key={s.key}
-                style={[
-                  styles.statCard,
-                  { backgroundColor: theme.surface, borderColor: theme.border },
-                ]}
-              >
+              <View key={s.key} style={[styles.statCard, { backgroundColor: theme.surface, borderColor: theme.border }]}>
                 <View style={[styles.statIcon, { backgroundColor: theme.surface2, borderColor: theme.border }]}>
                   <Ionicons name={s.icon} size={16} color={theme.black} />
                 </View>
-                <Text style={[styles.statValue, { color: theme.text }]}>{s.value}</Text>
+                <Text style={[styles.statValue, { color: theme.text }]}>
+                  {s.value.split(' / ')[0]}
+                  <Text style={{ color: theme.sub, fontSize: 13, fontWeight: '700' }}>
+                    {' / ' + s.value.split(' / ')[1]}
+                  </Text>
+                </Text>
                 <Text style={[styles.statLabel, { color: theme.sub }]} numberOfLines={1}>{s.label}</Text>
               </View>
             ))}
           </View>
+
           <View style={styles.statsRow}>
             {statsRow2.map(s => (
-              <View
-                key={s.key}
-                style={[
-                  styles.statCard,
-                  { backgroundColor: theme.surface, borderColor: theme.border },
-                ]}
-              >
+              <View key={s.key} style={[styles.statCard, { backgroundColor: theme.surface, borderColor: theme.border }]}>
                 <View style={[styles.statIcon, { backgroundColor: theme.surface2, borderColor: theme.border }]}>
                   <Ionicons name={s.icon} size={16} color={theme.black} />
                 </View>
-                <Text style={[styles.statValue, { color: theme.text }]}>{s.value}</Text>
+                <Text style={[styles.statValue, { color: theme.text }]}>
+                  {s.value.split(' / ')[0]}
+                  <Text style={{ color: theme.sub, fontSize: 13, fontWeight: '700' }}>
+                    {' / ' + s.value.split(' / ')[1]}
+                  </Text>
+                </Text>
                 <Text style={[styles.statLabel, { color: theme.sub }]} numberOfLines={1}>{s.label}</Text>
               </View>
             ))}
@@ -166,8 +437,7 @@ export default function HomeScreen() {
         <Text style={[styles.sectionTitle, { color: theme.sub }]}>Modules</Text>
       </View>
     );
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openCount, pendingCount, planningCount, offshoreCount, approvedCount, finalizedCount]);
+  }, [counts, theme, isSyncing, bootLoading]);
 
   const footer = (
     <View style={{ paddingHorizontal: 18, paddingVertical: 18 }}>
@@ -220,31 +490,15 @@ export default function HomeScreen() {
               </View>
 
               <View style={styles.rowTextWrap}>
-                <Text
-                  style={[
-                    styles.rowTitle,
-                    { color: inverted ? theme.blackText : theme.text },
-                  ]}
-                  numberOfLines={1}
-                >
+                <Text style={[styles.rowTitle, { color: inverted ? theme.blackText : theme.text }]} numberOfLines={1}>
                   {item.title}
                 </Text>
-                <Text
-                  style={[
-                    styles.rowSub,
-                    { color: inverted ? 'rgba(255,255,255,0.8)' : theme.sub },
-                  ]}
-                  numberOfLines={1}
-                >
+                <Text style={[styles.rowSub, { color: inverted ? 'rgba(255,255,255,0.8)' : theme.sub }]} numberOfLines={1}>
                   {item.subtitle}
                 </Text>
               </View>
 
-              <Ionicons
-                name="chevron-forward"
-                size={18}
-                color={inverted ? 'rgba(255,255,255,0.85)' : theme.sub}
-              />
+              <Ionicons name="chevron-forward" size={18} color={inverted ? 'rgba(255,255,255,0.85)' : theme.sub} />
             </Pressable>
           );
         }}
@@ -256,7 +510,6 @@ export default function HomeScreen() {
 const styles = StyleSheet.create({
   safe: { flex: 1 },
 
-  // Top
   topBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 2 },
   avatar: {
     width: 32, height: 32, borderRadius: 16,
@@ -266,7 +519,6 @@ const styles = StyleSheet.create({
   header: { fontSize: 30, fontWeight: '900', letterSpacing: -0.2 },
   subHeader: { marginTop: 6, fontSize: 14, fontWeight: '600' },
 
-  // Chips
   chipsRow: { flexDirection: 'row', gap: 8, marginTop: 14, flexWrap: 'wrap' },
   chip: {
     flexDirection: 'row', alignItems: 'center', gap: 8,
@@ -274,7 +526,6 @@ const styles = StyleSheet.create({
   },
   chipText: { fontSize: 13, fontWeight: '800', letterSpacing: 0.2 },
 
-  // Stats
   statsGrid: { marginTop: 14 },
   statsRow: { flexDirection: 'row', gap: 10, marginBottom: 10 },
   statCard: {
@@ -289,7 +540,6 @@ const styles = StyleSheet.create({
   statValue: { fontSize: 18, fontWeight: '900', marginBottom: 2, letterSpacing: 0.2 },
   statLabel: { fontSize: 12, fontWeight: '700', letterSpacing: 0.2 },
 
-  // Rows
   rowCard: {
     marginHorizontal: 18,
     marginTop: 10,
@@ -310,7 +560,6 @@ const styles = StyleSheet.create({
   rowTitle: { fontSize: 17, fontWeight: '900', letterSpacing: 0.2 },
   rowSub: { fontSize: 13, fontWeight: '700', marginTop: 2 },
 
-  // Section / Footer
   sectionTitle: { marginTop: 18, marginBottom: 6, fontSize: 12, fontWeight: '900', letterSpacing: 0.8, textTransform: 'uppercase' },
   footerCard: { borderRadius: 16, borderWidth: 1, padding: 14 },
   footerTitle: { fontSize: 16, fontWeight: '900', letterSpacing: 0.2 },

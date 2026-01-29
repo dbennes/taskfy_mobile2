@@ -1,390 +1,347 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useMemo, useState } from "react";
 import {
+  SafeAreaView,
   View,
   Text,
   TextInput,
-  ScrollView,
   Pressable,
-  Modal,
+  ActivityIndicator,
   StyleSheet,
-  KeyboardAvoidingView,
-  Platform,
-} from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+  Alert,
+  FlatList,
+} from "react-native";
+import { useRouter } from "expo-router";
+import { Ionicons } from "@expo/vector-icons";
+import { fetchJobcards, postConstraint } from "../services/api";
+import { readJobcardsCache } from "../utils/fsCache";
 
-import { fetchJobcards, postImpediment } from '../services/api';
-
-// 🎨 Tema inspirado no Uber (80% claro, 20% preto)
-const theme = {
-  bg: '#F9FAFB',
-  surface: '#FFFFFF',
-  surface2: '#F3F4F6',
-  border: '#E5E7EB',
-  text: '#111827',
-  sub: '#6B7280',
-  black: '#000000',
-  blackText: '#FFFFFF',
-  accentYellow: '#FFD600',
-  accentRed: '#EF4444',
-  accentGreen: '#10B981',
+type Jobcard = {
+  id: number;
+  job_card_number: string;
+  job_title?: string;
 };
 
-const constraintOptions = [
-  { key: 'scaffold', label: 'Scaffold' },
-  { key: 'material', label: 'Material' },
-  { key: 'engineering', label: 'Engineering' },
-  { key: 'mainpower', label: 'Mainpower' },
-  { key: 'tools', label: 'Tools' },
-  { key: 'access', label: 'Access' },
-  { key: 'pwt', label: 'PWT' },
-];
-
-const PENDING_KEY = 'pending_impediments';
-
-async function savePendingImpediment(payload: any) {
-  try {
-    const raw = await AsyncStorage.getItem(PENDING_KEY);
-    const list = raw ? JSON.parse(raw) : [];
-    list.push({ ...payload, ts: Date.now() });
-    await AsyncStorage.setItem(PENDING_KEY, JSON.stringify(list));
-  } catch {}
-}
-
 export default function ReportConstraintsScreen() {
-  const [jobcardNumber, setJobcardNumber] = useState('');
-  const [origin, setOrigin] = useState<'CLIENT' | 'MABU' | null>(null);
-  const [constraints, setConstraints] = useState<Record<string, boolean>>({});
-  const [other, setOther] = useState('');
-  const [notes, setNotes] = useState('');
-  const [confirmModal, setConfirmModal] = useState(false);
-  const [successModal, setSuccessModal] = useState(false);
-  const [jobcards, setJobcards] = useState<any[]>([]);
+  const router = useRouter();
+
+  const [jobcards, setJobcards] = useState<Jobcard[]>([]);
+  const [jobcardNumber, setJobcardNumber] = useState("");
   const [loadingJobcards, setLoadingJobcards] = useState(true);
+  const [updatingJobcards, setUpdatingJobcards] = useState(false);
 
+  const [description, setDescription] = useState("");
+  const [syncing, setSyncing] = useState(false);
+
+  const jobcardSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const jc of jobcards) {
+      const n = (jc?.job_card_number || "").toString().trim();
+      if (n) s.add(n);
+    }
+    return s;
+  }, [jobcards]);
+
+  // suggestions
+  const suggestions = useMemo(() => {
+    const q = jobcardNumber.trim().toLowerCase();
+    if (!q) return [];
+    const list = jobcards
+      .filter((jc) => jc?.job_card_number?.toLowerCase().includes(q))
+      .slice(0, 10);
+    return list;
+  }, [jobcardNumber, jobcards]);
+
+  // Cache-first + refresh online
   useEffect(() => {
-    (async () => {
-      const data = await fetchJobcards();
-      setJobcards(data);
-      setLoadingJobcards(false);
-    })();
-  }, []);
+    let alive = true;
 
-  const handleToggleConstraint = (key: string) => {
-    setConstraints(prev => ({ ...prev, [key]: !prev[key] }));
-  };
+    const load = async () => {
+      // 1) cache primeiro
+      const cached = await readJobcardsCache();
+      if (!alive) return;
 
-  const handleSubmit = () => {
-    if (!jobcardNumber) {
-      alert('Please enter the JobCard number.');
-      return;
-    }
-    if (loadingJobcards) {
-      alert('Please wait for jobcards to load.');
-      return;
-    }
-    const exists = jobcards.some(jc =>
-      jc.job_card_number?.toString().trim().toUpperCase() === jobcardNumber.trim().toUpperCase()
-    );
-    if (!exists) {
-      alert('JobCard not found! Please check the entered number.');
-      return;
-    }
-    setConfirmModal(true);
-  };
+      if (cached.length) {
+        setJobcards(cached as any);
+        setLoadingJobcards(false);
+      } else {
+        setLoadingJobcards(true);
+      }
 
-  const handleConfirmSave = async () => {
-    setConfirmModal(false);
-
-    const payload = {
-      jobcard_number: jobcardNumber,
-      scaffold: constraints.scaffold || false,
-      material: constraints.material || false,
-      engineering: constraints.engineering || false,
-      mainpower: constraints.mainpower || false,
-      tools: constraints.tools || false,
-      access: constraints.access || false,
-      pwt: constraints.pwt || false,
-      other,
-      notes,
-      origin_shell: origin === 'CLIENT',
-      origin_utc: origin === 'MABU',
+      // 2) online background
+      setUpdatingJobcards(true);
+      try {
+        const fresh = await fetchJobcards();
+        if (!alive) return;
+        if (Array.isArray(fresh)) {
+          setJobcards(fresh as any);
+        }
+      } catch {
+        // mantém cache
+      } finally {
+        if (alive) {
+          setUpdatingJobcards(false);
+          setLoadingJobcards(false);
+        }
+      }
     };
 
-    try {
-      const ok = await postImpediment(payload);
-      if (ok) {
-        setSuccessModal(true);
-        resetForm();
-      } else {
-        await savePendingImpediment(payload);
-        alert("Network error. Impediment saved locally and will be synchronized when online.");
-        resetForm();
-      }
-    } catch {
-      await savePendingImpediment(payload);
-      alert("Network error. Impediment saved locally and will be synchronized when online.");
-      resetForm();
+    load();
+
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const jobcardExists = useMemo(() => {
+    const n = jobcardNumber.trim();
+    if (!n) return false;
+    return jobcardSet.has(n);
+  }, [jobcardNumber, jobcardSet]);
+
+  const handleSearch = async () => {
+    if (loadingJobcards && jobcards.length === 0) {
+      Alert.alert("Please wait", "Jobcards are still loading.");
+      return;
     }
+    const n = jobcardNumber.trim();
+    if (!n) return;
+    if (!jobcardSet.has(n)) {
+      Alert.alert("Not found", "Jobcard number not found in cache.");
+      return;
+    }
+    // segue seu fluxo (sem mudar layout)
+    Alert.alert("OK", "Jobcard found. You can report constraint.");
   };
 
-  const resetForm = () => {
-    setJobcardNumber('');
-    setOrigin(null);
-    setConstraints({});
-    setOther('');
-    setNotes('');
+  const handleSubmit = async () => {
+    const n = jobcardNumber.trim();
+    if (!n) {
+      Alert.alert("Missing", "Please type a jobcard number.");
+      return;
+    }
+    if (!jobcardSet.has(n)) {
+      Alert.alert("Not found", "Jobcard number not found.");
+      return;
+    }
+    if (!description.trim()) {
+      Alert.alert("Missing", "Please type a description.");
+      return;
+    }
+
+    setSyncing(true);
+    try {
+      await postConstraint({
+        job_card_number: n,
+        description: description.trim(),
+      });
+
+      Alert.alert("Saved", "Constraint reported successfully.");
+      setDescription("");
+      setJobcardNumber("");
+    } catch (e: any) {
+      Alert.alert("Error", e?.message || "Failed to submit constraint.");
+    } finally {
+      setSyncing(false);
+    }
   };
 
   return (
-    <KeyboardAvoidingView
-      style={{ flex: 1, backgroundColor: theme.bg }}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-    >
-      <ScrollView contentContainerStyle={styles.container}>
-        
-        {/* Header */}
-        <View style={styles.headerCard}>
-          <Ionicons name="alert-circle-outline" size={22} color={theme.black} style={{ marginRight: 8 }} />
-          <Text style={styles.headerTitle}>Register Constraints</Text>
-        </View>
+    <SafeAreaView style={styles.safe}>
+      <View style={styles.header}>
+        <Text style={styles.title}>Report Constraints</Text>
+        <Text style={styles.subtitle}>Register impediments for a jobcard</Text>
+      </View>
 
-        {/* Form */}
-        <View style={styles.formCard}>
-          <Text style={styles.label}>JobCard Number</Text>
-          <TextInput
-            style={styles.input}
-            placeholder="Enter JobCard Number"
-            value={jobcardNumber}
-            onChangeText={setJobcardNumber}
-            placeholderTextColor={theme.sub}
-          />
+      <View style={styles.container}>
+        <Text style={styles.label}>Jobcard Number</Text>
 
-          <Text style={styles.label}>Origin</Text>
-          <View style={styles.originRow}>
-            {['CLIENT', 'MABU'].map(opt => (
-              <Pressable
-                key={opt}
-                style={[styles.originBtn, origin === opt && styles.originBtnActive]}
-                onPress={() => setOrigin(opt as 'CLIENT' | 'MABU')}
-              >
-                <Text style={[styles.originText, origin === opt && styles.originTextActive]}>{opt}</Text>
-              </Pressable>
-            ))}
+        <View style={styles.row}>
+          <View style={styles.inputWrap}>
+            <Ionicons name="search-outline" size={16} color="#444" style={{ marginRight: 8 }} />
+            <TextInput
+              value={jobcardNumber}
+              onChangeText={setJobcardNumber}
+              placeholder="Type jobcard number..."
+              placeholderTextColor="#666"
+              style={styles.input}
+              autoCapitalize="characters"
+            />
           </View>
-
-          <Text style={styles.label}>Constraints</Text>
-          <View style={styles.constraintsGrid}>
-            {constraintOptions.map(opt => (
-              <Pressable
-                key={opt.key}
-                style={styles.checkboxWrap}
-                onPress={() => handleToggleConstraint(opt.key)}
-              >
-                <View style={[styles.checkbox, constraints[opt.key] && styles.checkboxChecked]}>
-                  {constraints[opt.key] && <Ionicons name="checkmark" size={16} color={theme.blackText} />}
-                </View>
-                <Text style={styles.checkboxLabel}>{opt.label}</Text>
-              </Pressable>
-            ))}
-          </View>
-
-          <Text style={styles.label}>Other Constraints</Text>
-          <TextInput
-            style={styles.input}
-            placeholder="Other impediments..."
-            value={other}
-            onChangeText={setOther}
-            placeholderTextColor={theme.sub}
-          />
-
-          <Text style={styles.label}>Notes</Text>
-          <TextInput
-            style={[styles.input, { minHeight: 80, textAlignVertical: 'top' }]}
-            placeholder="Additional notes..."
-            value={notes}
-            onChangeText={setNotes}
-            multiline
-            placeholderTextColor={theme.sub}
-          />
-
-          <Pressable style={styles.submitBtn} onPress={handleSubmit}>
-            <Ionicons name="checkmark-circle" size={18} color="#fff" style={{ marginRight: 6 }} />
-            <Text style={styles.submitBtnText}>Submit</Text>
-          </Pressable>
 
           <Pressable
-            style={styles.syncBtn}
-            onPress={async () => {
-              const raw = await AsyncStorage.getItem(PENDING_KEY);
-              const list = raw ? JSON.parse(raw) : [];
-              let success = 0;
-              for (const item of list) {
-                const ok = await postImpediment(item);
-                if (ok) success++;
-              }
-              if (success > 0) {
-                await AsyncStorage.setItem(PENDING_KEY, JSON.stringify(list.filter((_: any, i: number) => i >= success)));
-                alert(`${success} impediment(s) synchronized!`);
-              } else {
-                alert('No impediments synchronized. Please check your connection.');
-              }
-            }}
+            style={[styles.searchBtn, { opacity: jobcardNumber.trim() ? 1 : 0.5 }]}
+            onPress={handleSearch}
+            disabled={!jobcardNumber.trim()}
           >
-            <Ionicons name="cloud-upload-outline" size={18} color="#fff" />
-            <Text style={styles.syncBtnText}>Synchronize</Text>
+            <Ionicons name="checkmark-outline" size={18} color="#fff" />
           </Pressable>
         </View>
-      </ScrollView>
 
-      {/* Modals */}
-      <Modal visible={confirmModal} transparent animationType="fade">
-        <View style={styles.modalBg}>
-          <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>Confirm Save</Text>
-            <Text style={styles.modalBody}>Are you sure you want to save the Constraints?</Text>
-            <View style={styles.modalFooter}>
-              <Pressable style={styles.modalBtnGreen} onPress={handleConfirmSave}>
-                <Text style={styles.modalBtnTextWhite}>Yes</Text>
-              </Pressable>
-              <Pressable style={styles.modalBtn} onPress={() => setConfirmModal(false)}>
-                <Text style={styles.modalBtnText}>No</Text>
-              </Pressable>
-            </View>
+        <View style={styles.hintRow}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {jobcardNumber.trim() ? (
+              <>
+                <Ionicons
+                  name={jobcardExists ? "checkmark-circle-outline" : "close-circle-outline"}
+                  size={16}
+                  color={jobcardExists ? "#16a34a" : "#dc2626"}
+                />
+                <Text style={[styles.hint, { color: jobcardExists ? "#16a34a" : "#dc2626" }]}>
+                  {jobcardExists ? "Jobcard found" : "Not found"}
+                </Text>
+              </>
+            ) : (
+              <Text style={styles.hint}>Type to search</Text>
+            )}
           </View>
-        </View>
-      </Modal>
 
-      <Modal visible={successModal} transparent animationType="fade">
-        <View style={styles.modalBg}>
-          <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>Saved!</Text>
-            <Text style={styles.modalBody}>Constraints registered successfully!</Text>
-            <View style={styles.modalFooter}>
-              <Pressable style={styles.modalBtnGreen} onPress={() => setSuccessModal(false)}>
-                <Text style={styles.modalBtnTextWhite}>OK</Text>
-              </Pressable>
+          {updatingJobcards && (
+            <View style={styles.syncPill}>
+              <ActivityIndicator size="small" color="#0E1111" />
+              <Text style={styles.syncPillText}>Loading…</Text>
             </View>
-          </View>
+          )}
         </View>
-      </Modal>
-    </KeyboardAvoidingView>
+
+        {!!suggestions.length && (
+          <View style={styles.suggestBox}>
+            <FlatList
+              data={suggestions}
+              keyExtractor={(item) => String(item.id)}
+              renderItem={({ item }) => (
+                <Pressable
+                  onPress={() => setJobcardNumber(item.job_card_number)}
+                  style={styles.suggestItem}
+                >
+                  <Text style={styles.suggestTitle}>{item.job_card_number}</Text>
+                  <Text style={styles.suggestSub} numberOfLines={1}>
+                    {item.job_title || "No title"}
+                  </Text>
+                </Pressable>
+              )}
+            />
+          </View>
+        )}
+
+        <Text style={[styles.label, { marginTop: 14 }]}>Description</Text>
+        <View style={styles.textAreaWrap}>
+          <TextInput
+            value={description}
+            onChangeText={setDescription}
+            placeholder="Describe the constraint..."
+            placeholderTextColor="#666"
+            style={styles.textArea}
+            multiline
+          />
+        </View>
+
+        <Pressable
+          style={[styles.submitBtn, { opacity: syncing ? 0.7 : 1 }]}
+          onPress={handleSubmit}
+          disabled={syncing}
+        >
+          {syncing ? (
+            <ActivityIndicator color="#fff" />
+          ) : (
+            <>
+              <Ionicons name="send-outline" size={16} color="#fff" />
+              <Text style={styles.submitText}>Submit</Text>
+            </>
+          )}
+        </Pressable>
+      </View>
+    </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { padding: 18, paddingBottom: 40 },
-  headerCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-    backgroundColor: theme.surface,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: theme.border,
-    marginBottom: 18,
-  },
-  headerTitle: { fontSize: 18, fontWeight: '800', color: theme.text },
-  formCard: {
-    backgroundColor: theme.surface,
+  safe: { flex: 1, backgroundColor: "#F7F8FA" },
+
+  header: { paddingHorizontal: 18, paddingTop: 10, paddingBottom: 8 },
+  title: { fontSize: 22, fontWeight: "900", color: "#0E1111" },
+  subtitle: { marginTop: 4, fontSize: 13, fontWeight: "700", color: "#475569" },
+
+  container: { paddingHorizontal: 18, paddingTop: 12 },
+
+  label: { fontSize: 12, fontWeight: "900", color: "#475569", marginBottom: 8 },
+
+  row: { flexDirection: "row", alignItems: "center" },
+  inputWrap: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#FFFFFF",
     borderRadius: 14,
-    padding: 18,
-    borderWidth: 1,
-    borderColor: theme.border,
-  },
-  label: { fontWeight: '700', color: theme.text, marginBottom: 6, fontSize: 14 },
-  input: {
-    backgroundColor: theme.surface2,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: theme.border,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    fontSize: 14,
-    color: theme.text,
-    marginBottom: 14,
-  },
-  originRow: { flexDirection: 'row', gap: 12, marginBottom: 16 },
-  originBtn: {
-    flex: 1,
-    backgroundColor: theme.surface2,
-    borderRadius: 10,
-    paddingVertical: 12,
-    alignItems: 'center',
     borderWidth: 1,
-    borderColor: theme.border,
+    borderColor: "#E5E7EB",
   },
-  originBtnActive: { backgroundColor: theme.black, borderColor: theme.black },
-  originText: { color: theme.text, fontWeight: '700', fontSize: 14 },
-  originTextActive: { color: theme.blackText },
-  constraintsGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 14, marginBottom: 16 },
-  checkboxWrap: { flexDirection: 'row', alignItems: 'center', flexBasis: '45%', marginBottom: 10 },
-  checkbox: {
-    width: 22,
-    height: 22,
-    borderRadius: 6,
-    backgroundColor: theme.surface2,
-    borderWidth: 2,
-    borderColor: theme.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginRight: 6,
+  input: { flex: 1, color: "#0E1111", fontWeight: "800" },
+
+  searchBtn: {
+    marginLeft: 10,
+    backgroundColor: "#000",
+    width: 44,
+    height: 44,
+    borderRadius: 14,
+    alignItems: "center",
+    justifyContent: "center",
   },
-  checkboxChecked: { backgroundColor: theme.black, borderColor: theme.black },
-  checkboxLabel: { fontSize: 13, color: theme.text, fontWeight: '600' },
+
+  hintRow: {
+    marginTop: 10,
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  hint: { fontSize: 12, fontWeight: "800" },
+
+  syncPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#EEF1F6",
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderWidth: 1,
+    borderColor: "#E5E7EB",
+  },
+  syncPillText: { fontSize: 12, fontWeight: "900", color: "#0E1111" },
+
+  suggestBox: {
+    marginTop: 10,
+    backgroundColor: "#fff",
+    borderWidth: 1,
+    borderColor: "#E5E7EB",
+    borderRadius: 14,
+    overflow: "hidden",
+    maxHeight: 220,
+  },
+  suggestItem: { paddingHorizontal: 12, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: "#EEF1F6" },
+  suggestTitle: { fontSize: 13, fontWeight: "900", color: "#0E1111" },
+  suggestSub: { marginTop: 2, fontSize: 12, fontWeight: "700", color: "#475569" },
+
+  textAreaWrap: {
+    backgroundColor: "#fff",
+    borderWidth: 1,
+    borderColor: "#E5E7EB",
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  textArea: { minHeight: 110, color: "#0E1111", fontWeight: "700" },
+
   submitBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: theme.black,
-    borderRadius: 12,
-    paddingVertical: 14,
-    justifyContent: 'center',
-    marginTop: 20,
-  },
-  submitBtnText: { color: '#fff', fontWeight: '800', fontSize: 15 },
-  syncBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: theme.text,
-    borderRadius: 12,
+    marginTop: 14,
+    backgroundColor: "#000",
+    borderRadius: 14,
     paddingVertical: 12,
-    justifyContent: 'center',
-    marginTop: 12,
+    alignItems: "center",
+    justifyContent: "center",
+    flexDirection: "row",
     gap: 8,
   },
-  syncBtnText: { color: '#fff', fontWeight: '700', fontSize: 14 },
-  modalBg: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.25)',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  modalCard: {
-    backgroundColor: theme.surface,
-    borderRadius: 14,
-    padding: 20,
-    minWidth: 280,
-    borderWidth: 1,
-    borderColor: theme.border,
-  },
-  modalTitle: { fontSize: 16, fontWeight: '800', color: theme.text, marginBottom: 10 },
-  modalBody: { fontSize: 14, color: theme.sub, textAlign: 'center', marginBottom: 16 },
-  modalFooter: { flexDirection: 'row', justifyContent: 'center', gap: 14 },
-  modalBtn: {
-    backgroundColor: theme.surface2,
-    borderRadius: 8,
-    paddingVertical: 10,
-    paddingHorizontal: 20,
-    alignItems: 'center',
-  },
-  modalBtnGreen: {
-    backgroundColor: theme.black,
-    borderRadius: 8,
-    paddingVertical: 10,
-    paddingHorizontal: 20,
-    alignItems: 'center',
-  },
-  modalBtnText: { color: theme.text, fontWeight: '700', fontSize: 14 },
-  modalBtnTextWhite: { color: '#fff', fontWeight: '700', fontSize: 14 },
+  submitText: { color: "#fff", fontWeight: "900" },
 });

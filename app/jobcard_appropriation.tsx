@@ -9,12 +9,15 @@ import {
   StyleSheet,
   Modal,
   ScrollView,
+  ActivityIndicator,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { fetchJobcards } from "../services/api";
 import { useRouter } from "expo-router";
-import AsyncStorage from "@react-native-async-storage/async-storage";
-import { syncAllJobcardDetails } from '../utils/syncAllJobcardDetails';
+import { syncAllJobcardDetails } from "../utils/syncAllJobcardDetails";
+import { readCacheJSON, writeCacheJSON } from "../utils/fsCache";
+
+const OFFLINE_KEY = "jobcards_offline";
 
 const theme = {
   bg: "#F7F8FA",
@@ -33,7 +36,6 @@ export default function JobCardPickerScreen() {
   const [filtered, setFiltered] = useState<any[]>([]);
   const [search, setSearch] = useState("");
 
-  // filtros
   const [disciplineFilter, setDisciplineFilter] = useState<string | null>(null);
   const [locationFilter, setLocationFilter] = useState<string | null>(null);
   const [levelFilter, setLevelFilter] = useState<string | null>(null);
@@ -42,7 +44,6 @@ export default function JobCardPickerScreen() {
   const [locations, setLocations] = useState<string[]>([]);
   const [levels, setLevels] = useState<string[]>([]);
 
-  // estados modais
   const [openDiscipline, setOpenDiscipline] = useState(false);
   const [openLocation, setOpenLocation] = useState(false);
   const [openLevel, setOpenLevel] = useState(false);
@@ -50,46 +51,80 @@ export default function JobCardPickerScreen() {
   const [syncing, setSyncing] = useState(false);
   const [progress, setProgress] = useState({ current: 0, total: 0 });
 
+  // ✅ loading UI
+  const [loading, setLoading] = useState(true);     // primeira carga (quando não tem nada)
+  const [updating, setUpdating] = useState(false);  // atualizando em background (quando já tem cache)
+
   const router = useRouter();
 
+  const computeFiltersLists = (data: any[]) => {
+    const d = [...new Set(data.map((j: any) => j.discipline).filter(Boolean))].sort() as string[];
+    const l = [...new Set(data.map((j: any) => j.location).filter(Boolean))].sort() as string[];
+    const lv = [...new Set(data.map((j: any) => j.level).filter(Boolean))].sort() as string[];
+    setDisciplines(d);
+    setLocations(l);
+    setLevels(lv);
+  };
+
+  const applyAll = (data: any[]) => {
+    setJobcards(data);
+    setFiltered(data);
+    computeFiltersLists(data);
+  };
+
   useEffect(() => {
+    let alive = true;
+
     (async () => {
-      let data = [];
+      // ✅ 1) mostra cache na hora (se existir)
+      const cached = await readCacheJSON<any[]>(OFFLINE_KEY, []);
+      if (!alive) return;
+
+      if (cached.length) {
+        applyAll(cached);
+        setLoading(false);
+        setUpdating(true); // vai atualizar online em background
+      } else {
+        setLoading(true); // não tem nada ainda -> mostra loading grande
+      }
+
+      // ✅ 2) online em background
       try {
         const fullData = await fetchJobcards();
-        data = fullData
-          .filter((j: any) =>
-            j.jobcard_status !== "NO CHECKED" &&
-            j.jobcard_status !== "NOT CHECKED"
-          )
-          .map((j: any) => ({
+
+        // mais eficiente: 1 passada
+        const data: any[] = [];
+        for (const j of fullData || []) {
+          const st = String(j?.jobcard_status || "");
+          if (st === "NO CHECKED" || st === "NOT CHECKED") continue;
+
+          data.push({
             job_card_number: j.job_card_number,
             discipline: j.discipline,
             location: j.location,
             level: j.level,
-          }));
-        await AsyncStorage.setItem("jobcards_offline", JSON.stringify(data));
-      } catch (err) {
-        const raw = await AsyncStorage.getItem("jobcards_offline");
-        if (raw) {
-          data = JSON.parse(raw);
-        } else {
-          // AVISO SE NÃO HOUVER DADOS LOCAIS
-          alert("Offline. No local jobcards available.");
-          data = [];
+          });
         }
+
+        await writeCacheJSON(OFFLINE_KEY, data);
+
+        if (!alive) return;
+        applyAll(data);
+      } catch (err) {
+        if (!alive) return;
+        if (!cached.length) {
+          alert("Offline. No local jobcards available.");
+        }
+      } finally {
+        if (!alive) return;
+        setLoading(false);
+        setUpdating(false);
       }
-      setJobcards(data);
-      setFiltered(data);
-
-      const d = [...new Set(data.map((j: any) => j.discipline))].sort() as string[];
-      const l = [...new Set(data.map((j: any) => j.location))].sort() as string[];
-      const lv = [...new Set(data.map((j: any) => j.level))].sort() as string[];
-
-      setDisciplines(d);
-      setLocations(l);
-      setLevels(lv);
     })();
+
+    return () => {
+      alive = false;
+    };
   }, []);
 
   const filterData = (
@@ -105,8 +140,9 @@ export default function JobCardPickerScreen() {
     if (lev) results = results.filter((j) => j.level === lev);
 
     if (searchText) {
+      const q = searchText.toLowerCase();
       results = results.filter((j) =>
-        j.job_card_number.toLowerCase().includes(searchText.toLowerCase())
+        String(j.job_card_number || "").toLowerCase().includes(q)
       );
     }
 
@@ -265,6 +301,18 @@ export default function JobCardPickerScreen() {
         />
       </View>
 
+      {loading && !jobcards.length ? (
+        <View style={styles.loadingCard}>
+          <ActivityIndicator size="small" color={theme.black} />
+          <Text style={styles.loadingText}>Loading jobcards...</Text>
+        </View>
+      ) : updating ? (
+        <View style={styles.updateBanner}>
+          <ActivityIndicator size="small" color={theme.black} />
+          <Text style={styles.updateBannerText}>Updating jobcards...</Text>
+        </View>
+      ) : null}
+
       {/* Selects */}
       {renderSelect(
         "Discipline",
@@ -311,12 +359,12 @@ export default function JobCardPickerScreen() {
           setSyncing(true);
           setProgress({ current: 0, total: 0 });
           try {
-            // Sincroniza lista simples
             const fullData = await fetchJobcards();
-            const data = fullData
-              .filter((j: any) =>
-                j.jobcard_status !== "NO CHECKED" &&
-                j.jobcard_status !== "NOT CHECKED"
+            const data = (fullData || [])
+              .filter(
+                (j: any) =>
+                  j.jobcard_status !== "NO CHECKED" &&
+                  j.jobcard_status !== "NOT CHECKED"
               )
               .map((j: any) => ({
                 job_card_number: j.job_card_number,
@@ -324,11 +372,10 @@ export default function JobCardPickerScreen() {
                 location: j.location,
                 level: j.level,
               }));
-            setJobcards(data);
-            setFiltered(data);
-            await AsyncStorage.setItem("jobcards_offline", JSON.stringify(data));
 
-            // Sincroniza detalhes de todas as jobcards com progresso
+            applyAll(data);
+            await writeCacheJSON(OFFLINE_KEY, data);
+
             await syncAllJobcardDetails((current, total) => {
               setProgress({ current, total });
             });
@@ -351,28 +398,47 @@ export default function JobCardPickerScreen() {
       {/* Modal de progresso */}
       <Modal visible={syncing} transparent animationType="fade">
         <View style={styles.modalBg}>
-          <View style={[styles.modalCard, { alignItems: 'center' }]}>
-            <Ionicons name="cloud-download-outline" size={32} color={theme.black} style={{ marginBottom: 12 }} />
-            <Text style={{ fontWeight: '900', fontSize: 16, marginBottom: 8, color: theme.text }}>
+          <View style={[styles.modalCard, { alignItems: "center" }]}>
+            <Ionicons
+              name="cloud-download-outline"
+              size={32}
+              color={theme.black}
+              style={{ marginBottom: 12 }}
+            />
+            <Text
+              style={{
+                fontWeight: "900",
+                fontSize: 16,
+                marginBottom: 8,
+                color: theme.text,
+              }}
+            >
               Downloading jobcard details...
             </Text>
             <Text style={{ fontSize: 14, color: theme.sub }}>
               {progress.current} / {progress.total} jobcards
             </Text>
             <View style={{ height: 8 }} />
-            <View style={{
-              width: '100%',
-              height: 8,
-              backgroundColor: theme.surface2,
-              borderRadius: 4,
-              overflow: 'hidden',
-              marginTop: 12,
-            }}>
-              <View style={{
-                width: progress.total > 0 ? `${(progress.current / progress.total) * 100}%` : '0%',
+            <View
+              style={{
+                width: "100%",
                 height: 8,
-                backgroundColor: theme.black,
-              }} />
+                backgroundColor: theme.surface2,
+                borderRadius: 4,
+                overflow: "hidden",
+                marginTop: 12,
+              }}
+            >
+              <View
+                style={{
+                  width:
+                    progress.total > 0
+                      ? `${(progress.current / progress.total) * 100}%`
+                      : "0%",
+                  height: 8,
+                  backgroundColor: theme.black,
+                }}
+              />
             </View>
           </View>
         </View>
@@ -381,7 +447,7 @@ export default function JobCardPickerScreen() {
       {/* Lista */}
       <FlatList
         data={filtered}
-        keyExtractor={(item) => item.job_card_number}
+        keyExtractor={(item) => String(item.job_card_number)}
         renderItem={renderItem}
         contentContainerStyle={{ paddingTop: 12 }}
       />
@@ -404,6 +470,53 @@ const styles = StyleSheet.create({
     marginBottom: 12,
   },
   searchInput: { flex: 1, fontSize: 14, color: theme.text },
+
+  loadingCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    backgroundColor: theme.surface,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: theme.border,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: 10,
+  },
+
+  updateBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    backgroundColor: "#FFF7CC", // amarelo bem clarinho (não grita)
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: "#F2E3A2",
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    marginBottom: 10,
+  },
+  updateBannerText: {
+    color: theme.text,
+    fontSize: 12,
+    fontWeight: "800",
+  },
+
+  loadingText: { color: theme.sub, fontSize: 13, fontWeight: "600" },
+
+  updatingCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: theme.surface,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: theme.border,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    marginBottom: 10,
+  },
+  updatingText: { color: theme.sub, fontSize: 12, fontWeight: "600" },
 
   selectBox: {
     flexDirection: "row",
@@ -436,7 +549,6 @@ const styles = StyleSheet.create({
   title: { fontSize: 15, fontWeight: "700", color: theme.text },
   sub: { fontSize: 13, color: theme.sub, marginTop: 2 },
 
-  // modal
   modalBg: {
     flex: 1,
     backgroundColor: "rgba(0,0,0,0.4)",
